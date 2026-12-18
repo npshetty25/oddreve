@@ -26,10 +26,23 @@ export interface ServerRoom {
   pendingThrows: { teamA: ThrowValue | null; teamB: ThrowValue | null };
   lastEvent: BallEvent | null;
   ballCycle: number;
-  /** Set when a ball was voided because someone showed no clear hand */
-  reball: { count: number; by: string } | null;
+  /**
+   * Set when a ball was voided and is thrown again: someone showed no clear hand at THROW,
+   * or a player reconnected mid-ball.
+   */
+  reball: { count: number; by: string; reason: ReballReason; /** the ball cycle that replaced the voided one */ cycle?: number } | null;
+  /** Matches won by each side in this room (rematches keep counting). */
+  series: SeriesScore;
   createdAt: number;
   updatedAt: number;
+}
+
+export type ReballReason = 'no_hand' | 'rejoin';
+
+export interface SeriesScore {
+  teamA: number;
+  teamB: number;
+  ties: number;
 }
 
 export type RoomAction =
@@ -39,7 +52,7 @@ export type RoomAction =
   | { action: 'toss_throw'; playerId: string; value: number; cycle?: number }
   | { action: 'toss_choice'; playerId: string; choice: 'bat' | 'bowl' }
   | { action: 'throw'; playerId: string; value: number; cycle?: number }
-  | { action: 'reball'; playerId: string; cycle: number }
+  | { action: 'reball'; playerId: string; cycle: number; reason?: ReballReason }
   | { action: 'start_innings_2'; playerId: string }
   | { action: 'reset'; playerId: string }
   | { action: 'leave'; playerId: string }
