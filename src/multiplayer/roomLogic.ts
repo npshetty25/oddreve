@@ -66,6 +66,7 @@ export function createRoom(opts: {
     lastEvent: null,
     ballCycle: 0,
     reball: null,
+    series: { teamA: 0, teamB: 0, ties: 0 },
     createdAt: now,
     updatedAt: now,
   };
@@ -85,7 +86,11 @@ function buildMatch(room: ServerRoom): MatchState {
   const a = teamPlayers(room, 'team_a');
   const b = teamPlayers(room, 'team_b');
   const is2v2 = room.format === '2v2';
+  // The toss call alternates between the sides from one match to the next.
+  const series = room.series ?? { teamA: 0, teamB: 0, ties: 0 };
+  const played = series.teamA + series.teamB + series.ties;
   return createInitialMatch({
+    tossCallerTeamId: played % 2 === 0 ? 'team_a' : 'team_b',
     mode: room.mode,
     format: room.format,
     maxOvers: room.maxOvers,
@@ -110,6 +115,11 @@ export function activePlayerFor(room: ServerRoom, teamId: TeamId): ServerRoomPla
   const activeId = innings.battingTeamId === matchTeam.id ? innings.activeBatterId : innings.activeBowlerId;
   const idx = matchTeam.players.findIndex((p) => p.id === activeId);
   return team.find((p) => p.slot === Math.max(0, idx)) ?? team[0];
+}
+
+/** Phases in which both sides throw on a countdown. */
+export function isThrowingPhase(phase: MatchState['phase'] | undefined): boolean {
+  return phase === 'toss_throw' || phase === 'innings1' || phase === 'innings2';
 }
 
 function isValidThrow(v: unknown): v is ThrowValue {
@@ -233,7 +243,15 @@ export function applyAction(room: ServerRoom, req: RoomAction, now = Date.now())
           const { nextState, event } = playBall(match, teamA, teamB);
           room.match = nextState;
           room.lastEvent = event;
-          if (nextState.phase === 'match_over') room.stage = 'match_over';
+          if (nextState.phase === 'match_over') {
+            room.stage = 'match_over';
+            const winner = nextState.result?.winnerTeamId;
+            const series = room.series ?? { teamA: 0, teamB: 0, ties: 0 };
+            if (winner === nextState.teamA.id) series.teamA += 1;
+            else if (winner === nextState.teamB.id) series.teamB += 1;
+            else series.ties += 1;
+            room.series = series;
+          }
         }
         room.pendingThrows = { teamA: null, teamB: null };
         room.ballCycle += 1;
@@ -242,13 +260,17 @@ export function applyAction(room: ServerRoom, req: RoomAction, now = Date.now())
     }
 
     case 'reball': {
-      // Someone had no clear hand at GO: void this ball for everyone and throw again.
-      const throwing =
-        match.phase === 'toss_throw' || match.phase === 'innings1' || match.phase === 'innings2';
-      if (!throwing || req.cycle !== room.ballCycle) return room; // stale or duplicate
+      // Someone had no clear hand at THROW (or reconnected mid-ball): void this ball for
+      // everyone and throw it again.
+      if (!isThrowingPhase(match.phase) || req.cycle !== room.ballCycle) return room; // stale or duplicate
       room.pendingThrows = { teamA: null, teamB: null };
       room.ballCycle += 1;
-      room.reball = { count: (room.reball?.count ?? 0) + 1, by: me.name };
+      room.reball = {
+        count: (room.reball?.count ?? 0) + 1,
+        by: me.name,
+        reason: req.reason === 'rejoin' ? 'rejoin' : 'no_hand',
+        cycle: room.ballCycle,
+      };
       return changed();
     }
 
