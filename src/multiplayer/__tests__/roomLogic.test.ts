@@ -96,6 +96,32 @@ describe('1v1 match flow through the room', () => {
     expect(room.match?.phase).toBe('toss_call');
   });
 
+  it('keeps a series score across rematches and alternates the toss call', () => {
+    const room = lobby();
+    applyAction(room, { action: 'start', playerId: 'h' });
+    expect(room.series).toEqual({ teamA: 0, teamB: 0, ties: 0 });
+    expect(room.match?.toss.callerTeamId).toBe('team_a');
+
+    // Match 1: host calls, wins the toss, bats 5 then out; guest is out first ball.
+    applyAction(room, { action: 'toss_call', playerId: 'h', call: 'odd' });
+    throws(room, { id: 'h', v: 1 }, { id: 'g', v: 2 }, 'toss_throw');
+    applyAction(room, { action: 'toss_choice', playerId: 'h', choice: 'bat' });
+    throws(room, { id: 'h', v: 5 }, { id: 'g', v: 1 });
+    throws(room, { id: 'h', v: 2 }, { id: 'g', v: 2 });
+    applyAction(room, { action: 'start_innings_2', playerId: 'g' });
+    throws(room, { id: 'h', v: 3 }, { id: 'g', v: 3 });
+    expect(room.match?.result?.winnerTeamId).toBe('team_a');
+    expect(room.series).toEqual({ teamA: 1, teamB: 0, ties: 0 });
+
+    // Rematch: the guest's side calls the toss this time; the host cannot.
+    applyAction(room, { action: 'reset', playerId: 'g' });
+    expect(room.match?.toss.callerTeamId).toBe('team_b');
+    expect(() => applyAction(room, { action: 'toss_call', playerId: 'h', call: 'even' })).toThrow(RoomError);
+    applyAction(room, { action: 'toss_call', playerId: 'g', call: 'even' });
+    expect(room.match?.phase).toBe('toss_throw');
+    expect(room.series.teamA).toBe(1);
+  });
+
   it('ignores stale throws from a previous ball and double submissions', () => {
     const room = lobby();
     applyAction(room, { action: 'start', playerId: 'h' });
@@ -138,7 +164,7 @@ describe('re-ball when no clear hand is shown', () => {
     expect(room.ballCycle).toBe(cycle + 1);
     expect(room.match?.innings1.score).toBe(0);
     expect(room.match?.innings1.balls).toBe(0);
-    expect(room.reball).toEqual({ count: 1, by: 'Guest' });
+    expect(room.reball).toEqual({ count: 1, by: 'Guest', reason: 'no_hand', cycle: cycle + 1 });
 
     // the host's old throw and a duplicate reball for the old cycle are ignored
     applyAction(room, { action: 'throw', playerId: 'h', value: 4, cycle });
@@ -150,6 +176,30 @@ describe('re-ball when no clear hand is shown', () => {
     // the next ball plays normally
     throws(room, { id: 'h', v: 4 }, { id: 'g', v: 2 });
     expect(room.match?.innings1.score).toBe(4);
+  });
+});
+
+describe('re-ball when a player reconnects mid-ball', () => {
+  it('restarts the current ball with a rejoin reason', () => {
+    const room = lobby();
+    applyAction(room, { action: 'start', playerId: 'h' });
+    applyAction(room, { action: 'toss_call', playerId: 'h', call: 'even' });
+    const cycle = room.ballCycle;
+    applyAction(room, { action: 'toss_throw', playerId: 'h', value: 3, cycle });
+    applyAction(room, { action: 'reball', playerId: 'g', cycle, reason: 'rejoin' });
+    expect(room.pendingThrows).toEqual({ teamA: null, teamB: null });
+    expect(room.ballCycle).toBe(cycle + 1);
+    expect(room.reball).toMatchObject({ count: 1, by: 'Guest', reason: 'rejoin' });
+    expect(room.match?.phase).toBe('toss_throw');
+  });
+
+  it('is ignored outside throwing phases', () => {
+    const room = lobby();
+    applyAction(room, { action: 'start', playerId: 'h' });
+    const cycle = room.ballCycle;
+    applyAction(room, { action: 'reball', playerId: 'g', cycle, reason: 'rejoin' }); // toss_call phase
+    expect(room.ballCycle).toBe(cycle);
+    expect(room.reball).toBeNull();
   });
 });
 
