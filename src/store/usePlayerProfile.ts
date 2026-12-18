@@ -10,7 +10,21 @@ export interface PlayerProfile {
   username?: string;
   gamesPlayed: number;
   gamesWon: number;
+  /** Added later: older saved profiles may not have these */
+  highScore?: number;
+  totalRuns?: number;
+  sixes?: number;
+  streak?: number;
+  bestStreak?: number;
   createdAt: string;
+}
+
+export interface GameRecord {
+  won: boolean;
+  /** Runs scored by the player's side */
+  runs: number;
+  /** Balls of 6 or more runs hit by the player's side */
+  sixes: number;
 }
 
 function generatePlayerId(): string {
@@ -38,7 +52,7 @@ interface PlayerProfileStore {
   initProfile: () => void;
   createProfile: (name: string, username?: string) => PlayerProfile;
   updateName: (name: string) => void;
-  recordGame: (won: boolean) => void;
+  recordGame: (game: GameRecord) => void;
   clearProfile: () => void;
 }
 
@@ -75,13 +89,19 @@ export const usePlayerProfile = create<PlayerProfileStore>((set, get) => ({
     set({ profile: updated });
   },
 
-  recordGame: (won: boolean) => {
+  recordGame: ({ won, runs, sixes }) => {
     const current = get().profile;
     if (!current) return;
-    const updated = {
+    const streak = won ? (current.streak ?? 0) + 1 : 0;
+    const updated: PlayerProfile = {
       ...current,
       gamesPlayed: current.gamesPlayed + 1,
       gamesWon: current.gamesWon + (won ? 1 : 0),
+      highScore: Math.max(current.highScore ?? 0, runs),
+      totalRuns: (current.totalRuns ?? 0) + runs,
+      sixes: (current.sixes ?? 0) + sixes,
+      streak,
+      bestStreak: Math.max(current.bestStreak ?? 0, streak),
     };
     saveProfile(updated);
     set({ profile: updated });
