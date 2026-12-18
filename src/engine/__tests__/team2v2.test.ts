@@ -143,7 +143,7 @@ describe('Phase 3 2v2 Team Format with Overs & Rotation', () => {
     match = selectTossChoice(match, 'bat');
 
     // Double runs on 4 and 4 with 0 strikes -> 8 runs
-    let step = playBall(match, 4, 4);
+    const step = playBall(match, 4, 4);
     match = step.nextState;
     expect(match.innings1.score).toBe(8);
     expect(step.event.isDouble).toBe(true);
