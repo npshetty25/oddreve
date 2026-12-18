@@ -362,6 +362,35 @@ body {
 .animate-bounce-in { animation: bounce-in 0.6s ease-out forwards; }
 .animate-shake { animation: shake 0.5s ease-in-out; }
 
+/* Ball result: pops in, holds, fades before the next countdown */
+@keyframes reveal {
+  0% { transform: scale(0.4); opacity: 0; }
+  10% { transform: scale(1.08); opacity: 1; }
+  18% { transform: scale(1); }
+  85% { transform: scale(1); opacity: 1; }
+  100% { transform: scale(0.96); opacity: 0; }
+}
+.animate-reveal { animation: reveal 2.4s ease-out both; }
+
+/* Innings break / match summary appear after the last ball has been shown */
+@keyframes overlay-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.animate-overlay-in { animation: overlay-in 0.35s ease-out 1.4s both; }
+
+/* Timer bar that empties (duration set inline) */
+@keyframes drain {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+.animate-drain {
+  transform-origin: left;
+  animation-name: drain;
+  animation-timing-function: linear;
+  animation-fill-mode: both;
+}
+
 /* ===================== */
 /* SCOREBOARD STRIP      */
 /* ===================== */
