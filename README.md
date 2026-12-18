@@ -12,7 +12,7 @@ Developed by [@npshetty25](https://github.com/npshetty25).
 # Install dependencies
 npm install
 
-# Run unit tests (29 tests)
+# Run unit tests
 npm test
 
 # Run local development server
@@ -33,8 +33,12 @@ Visit [http://localhost:3000](http://localhost:3000) in your browser.
 - **`5`**: Open Palm (all 5 digits extended)
 - **`6`**: Thumbs Up (upright thumb, other fingers folded)
 
-> **Stabilizer Engine**: Enforces a ~280ms consistent hold to eliminate camera jitter before locking in a throw.
-> **Accessible Fallback**: Integrated 0–6 quick tap buttons and keyboard shortcuts are always available if no camera is connected.
+> **Throw timing**: every ball counts down **3 - 2 - 1 - THROW!**. Show your number when THROW appears and
+> hold it until it says LOCKED (~0.8 s). The camera's most common reading in that window is your throw; players who
+> already show their number on "1" are read correctly too. No hand at all = re-ball.
+> **Accessible Fallback**: the touch keypad and keys **0–6** lock a throw for the current ball if you have no camera.
+> **Camera**: needs a secure page (`https://` or `localhost`). Opening the dev server on a phone over plain
+> `http://192.168...` will not get camera access.
 
 ---
 
@@ -56,18 +60,36 @@ Visit [http://localhost:3000](http://localhost:3000) in your browser.
 - Bowling alternates every over (every 6 balls).
 
 ### 4. 🤖 Play Against Computer
-- Play solo matches against an automated bot that participates in tosses and throws simultaneously.
+- Play solo matches against the computer. Pick a level on the setup screen:
+  - **Casual**: throws at random.
+  - **Pro**: remembers which numbers you throw (and what you throw after each number), predicts your
+    next throw and picks its own by expected result under the real rules, with some randomness (`src/engine/bot.ts`).
+- Rematches keep a series score (`You 2 - 1 Computer`).
+
+### 5. Match flow & extras
+- After every ball a big result card shows both throws and the call (FOUR!, OUT!, STRIKE!...).
+- Innings break card with the first-innings summary and target; the second innings starts by itself after a few seconds (or START NOW).
+- Match summary: both innings ball by ball, 4s/6s/dots, series score, PLAY AGAIN / SHARE / MENU.
+- Sound effects and phone vibration (mute button in the top bar; remembered).
+- Profile stats on the home screen: played, won, best score, win streak.
+- Touch keypad docks under the game (KEYPAD button, remembered); keys 0-6 always work.
+- Online lobby has a camera check (your hand reading + your friend's video) and a share button; rematches alternate who calls the toss.
 
 ---
 
-## 🌐 Anti-Cheat Online Multiplayer
+## 🌐 Fair Play Online
 
-- **Room Code**: Host creates a room and shares the 5-character code.
-- **Cryptographic Commitments**:
-  1. Each player submits a commitment hash: $\text{SHA-256}(throwValue + \text{":"} + nonce)$.
-  2. Once both commitments arrive at the server, both players reveal their throw + nonce.
-  3. The server validates that the reveals match their hashes before resolving the ball, preventing either player from waiting to see the other's hand.
-- **Reconnection Window**: 30-second grace period before forfeiture.
+- **Room Code**: Host creates a room and shares the 5-character code or invite link.
+- **Sightscreen**: the opponent's video is hidden from the start of the 3-2-1 until both throws are locked,
+  so nobody can react to the other hand.
+- **Hidden throws**: a throw that is waiting for the other player is sent to guests only as "ready", never as a value.
+- **Synchronised countdown**: each guest's countdown starts early by half its measured round-trip time, so both
+  players reach THROW together.
+- **Rejoin**: if a guest's connection drops (or they refresh), they reconnect to the same seat automatically and
+  the current ball is thrown again. The host's tab runs the room, so the match ends if the host leaves.
+
+(`src/multiplayer/commitment.ts` / `roomManager.ts` hold an earlier commit-reveal design for a server; the
+peer-to-peer mode does not use them.)
 
 ---
 
@@ -77,12 +99,14 @@ Visit [http://localhost:3000](http://localhost:3000) in your browser.
 npm test
 ```
 
-Runs 29 tests across:
+Runs tests across:
 - Cricket rules & chase resolution
 - Baseball strikes, doubles, and strike-out conditions
 - 2v2 rotation and all-out state
-- Vision classifier & stability filtering
-- Multiplayer commitment-reveal cryptography and lobby state transitions
+- Vision classifier and the THROW capture window
+- Room rules (lobby, toss, re-balls, rejoin, series score, alternating toss call)
+- Computer opponent (casual vs pro behaviour)
+- Peer-to-peer rooms against an in-memory PeerJS fake (hidden throws, countdown sync, reconnect, host leaving)
 
 ---
 
@@ -95,8 +119,8 @@ static/serverless host (Vercel included) with nothing to configure.
 - The host creates a room and shares the 5-letter code or invite link.
 - The host must keep the game tab open for the whole match (if they leave, the room ends).
 - Both players see each other's live video in 1v1. 2v2 shares game data only.
-- Every ball uses a synchronized **3 - 2 - 1** countdown; each camera's most common reading
-  from the last 600 ms is submitted at "GO", so both throws happen at the same moment.
+- Every ball uses a synchronized **3 - 2 - 1 - THROW!** countdown; each camera is read in a short
+  window around THROW, so both throws happen at the same moment.
 
 ### TURN relay (for strict networks)
 
