@@ -21,6 +21,8 @@ export interface CreateMatchParams {
   teamBName?: string;
   teamAPlayers?: string[]; // Player names
   teamBPlayers?: string[];
+  /** Which team calls odd or even (rematches alternate). Defaults to team_a. */
+  tossCallerTeamId?: 'team_a' | 'team_b';
 }
 
 export function createInitialMatch(params: CreateMatchParams = {}): MatchState {
@@ -92,7 +94,7 @@ export function createInitialMatch(params: CreateMatchParams = {}): MatchState {
     teamB,
     phase: 'toss_call',
     toss: {
-      callerTeamId: 'team_a',
+      callerTeamId: params.tossCallerTeamId === 'team_b' ? 'team_b' : 'team_a',
       call: 'odd',
       teamAThrow: null,
       teamBThrow: null,
@@ -230,6 +232,18 @@ export function startInnings2(state: MatchState): MatchState {
   };
 }
 
+/** Baseball: consecutive strikes on the active batter (strikes must be in a row). */
+export function currentStrikesOf(innings: InningsState | null | undefined): number {
+  if (!innings) return 0;
+  let strikes = 0;
+  for (let i = innings.events.length - 1; i >= 0; i--) {
+    const prev = innings.events[i];
+    if (prev.batterId !== innings.activeBatterId || prev.isOut || !prev.isStrike) break;
+    strikes++;
+  }
+  return strikes;
+}
+
 /**
  * Pure function: resolveBall
  * (state, throwA, throwB) -> newState + event
@@ -260,21 +274,7 @@ export function playBall(
     state.mode === 'baseball' ? baseballBallRule : cricketBallRule;
 
   // For baseball, count consecutive strikes on active batter
-  let currentStrikes = 0;
-  if (state.mode === 'baseball') {
-    // Count consecutive strikes for current active batter
-    for (let i = innings.events.length - 1; i >= 0; i--) {
-      const prev = innings.events[i];
-      if (prev.batterId !== innings.activeBatterId) break;
-      if (prev.isOut) break;
-      if (prev.isStrike) {
-        currentStrikes++;
-      } else {
-        // Break on non-strike ball because strikes must be CONSECUTIVE
-        break;
-      }
-    }
-  }
+  const currentStrikes = state.mode === 'baseball' ? currentStrikesOf(innings) : 0;
 
   const resolution = ruleConfig.resolveBall(batterThrow, bowlerThrow, {
     currentStrikes,
