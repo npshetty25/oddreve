@@ -1,31 +1,26 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useCallback } from 'react';
 
 export type Theme = 'light' | 'dark';
 
+const STORAGE_KEY = 'oddoreve-theme';
+
+/**
+ * Light/dark theme. The current theme lives on <html class="dark"> (set before first paint by
+ * the script in layout.tsx), so it is read from there instead of being copied into React state.
+ */
 export function useTheme() {
-  const [theme, setThemeState] = useState<Theme>('light');
-
-  useEffect(() => {
-    const stored = localStorage.getItem('oddoreve-theme') as Theme | null;
-    const isDark = document.documentElement.classList.contains('dark');
-    setThemeState(stored || (isDark ? 'dark' : 'light'));
-  }, []);
-
   const setTheme = useCallback((newTheme: Theme) => {
-    setThemeState(newTheme);
-    localStorage.setItem('oddoreve-theme', newTheme);
-    if (newTheme === 'dark') {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
+    try {
+      localStorage.setItem(STORAGE_KEY, newTheme);
+    } catch {}
+    document.documentElement.classList.toggle('dark', newTheme === 'dark');
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme(theme === 'dark' ? 'light' : 'dark');
-  }, [theme, setTheme]);
+    setTheme(document.documentElement.classList.contains('dark') ? 'light' : 'dark');
+  }, [setTheme]);
 
-  return { theme, setTheme, toggleTheme };
+  return { setTheme, toggleTheme };
 }
