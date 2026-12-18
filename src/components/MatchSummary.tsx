@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import confetti from 'canvas-confetti';
 import { Check, EyeOff, Share2 } from 'lucide-react';
 import { MatchState } from '@/engine/types';
-import { ballChipClass, ballLabel, InningsSummary, summarizeInnings } from '@/engine/stats';
+import { ballChipClass, ballLabel, callForBall, InningsSummary, summarizeInnings, throwsForSide } from '@/engine/stats';
 
 export interface SeriesView {
   mine: number;
@@ -37,6 +37,9 @@ export function MatchSummary({
   onHide: () => void;
 }) {
   const [shared, setShared] = useState<'copied' | 'shared' | null>(null);
+  // The ball picked in the ball-by-ball strip, to replay its throws.
+  const [picked, setPicked] = useState<{ teamId: string; index: number } | null>(null);
+  const myTeam = myTeamId === match.teamA.id ? match.teamA : match.teamB;
   const isBaseball = match.mode === 'baseball';
   const winnerId = match.result?.winnerTeamId;
   const isTie = winnerId === 'tie' || winnerId === null || winnerId === undefined;
@@ -115,6 +118,7 @@ export function MatchSummary({
         </div>
 
         <div className="p-3 space-y-2 overflow-y-auto min-h-0">
+          <p className="font-num text-[10px] font-bold uppercase text-black/50">Tap a ball to see both throws</p>
           {innings.map((inn) => {
             const isMine = inn.teamId === myTeamId;
             return (
@@ -135,17 +139,32 @@ export function MatchSummary({
                 </div>
                 {inn.events.length > 0 && (
                   <div className="flex flex-wrap gap-1 mt-1.5">
-                    {inn.events.map((b, i) => (
-                      <span
-                        key={i}
-                        title={b.description}
-                        className={`w-5 h-5 flex items-center justify-center font-num text-[10px] font-black border border-black ${ballChipClass(b)}`}
-                      >
-                        {ballLabel(b, isBaseball)}
-                      </span>
-                    ))}
+                    {inn.events.map((b, i) => {
+                      const active = picked?.teamId === inn.teamId && picked.index === i;
+                      return (
+                        <button
+                          key={i}
+                          type="button"
+                          onClick={() => setPicked(active ? null : { teamId: inn.teamId, index: i })}
+                          aria-pressed={active}
+                          aria-label={`Ball ${i + 1}: ${b.description}`}
+                          className={`w-5 h-5 flex items-center justify-center font-num text-[10px] font-black border border-black cursor-pointer ${ballChipClass(b)} ${active ? 'outline-2 outline-offset-1 outline-black scale-110' : ''}`}
+                        >
+                          {ballLabel(b, isBaseball)}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
+                {picked?.teamId === inn.teamId && inn.events[picked.index] && (() => {
+                  const ball = inn.events[picked.index];
+                  const t = throwsForSide(ball, myTeam);
+                  return (
+                    <p className="mt-1.5 px-1.5 py-1 bg-white border-2 border-black font-num text-[11px] font-black uppercase">
+                      Ball {picked.index + 1}: you {t.mine} v {t.theirs} {oppLabel} → {callForBall(ball, isBaseball).headline}
+                    </p>
+                  );
+                })()}
               </div>
             );
           })}
