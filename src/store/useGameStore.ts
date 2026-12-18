@@ -31,6 +31,7 @@ export interface SeriesScore {
 
 const BOT_LEVEL_KEY = 'oddoreve-bot-level';
 const EMPTY_SERIES: SeriesScore = { teamA: 0, teamB: 0, ties: 0 };
+const COMPUTER_TOSS_CALL_MS = 1500;
 
 function savedBotLevel(): BotLevel {
   if (typeof window === 'undefined') return 'casual';
@@ -123,20 +124,30 @@ export const useGameStore = create<GameStore>((set, get) => ({
     const opp = params?.opponentType ?? get().opponentType;
     const series = params?.keepSeries ? get().series : EMPTY_SERIES;
     const played = series.teamA + series.teamB + series.ties;
+    // The toss call alternates match by match, against the computer too.
+    const tossCallerTeamId = played % 2 === 1 ? 'team_b' : 'team_a';
+    const match = createInitialMatch({
+      ...params,
+      teamAName: params?.teamAName ?? 'You',
+      teamBName: params?.teamBName ?? (opp === 'computer' ? 'Computer' : 'Friend'),
+      tossCallerTeamId,
+    });
     set({
       opponentType: opp,
       series,
-      match: createInitialMatch({
-        ...params,
-        teamAName: params?.teamAName ?? 'You',
-        teamBName: params?.teamBName ?? (opp === 'computer' ? 'Computer' : 'Friend'),
-        // Against the computer the player always calls; between people it alternates.
-        tossCallerTeamId: opp === 'human' && played % 2 === 1 ? 'team_b' : 'team_a',
-      }),
+      match,
       lastBallEvent: null,
       ballCycle: 0,
       pendingThrows: { teamA: null, teamB: null },
     });
+
+    if (opp === 'computer' && tossCallerTeamId === 'team_b') {
+      setTimeout(() => {
+        // Only call if this is still the same match waiting on the computer.
+        if (get().match !== match) return;
+        get().callToss(match.teamB.id, Math.random() < 0.5 ? 'odd' : 'even');
+      }, COMPUTER_TOSS_CALL_MS);
+    }
   },
 
   setMode: (mode) => {
