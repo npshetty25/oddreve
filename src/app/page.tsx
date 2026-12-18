@@ -1,16 +1,23 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { useGameStore } from '@/store/useGameStore';
 import { useTheme } from '@/store/useTheme';
 import { usePlayerProfile } from '@/store/usePlayerProfile';
 import { Scoreboard } from '@/components/Scoreboard';
 import { CommentaryCard } from '@/components/CommentaryCard';
+import { BallReveal } from '@/components/BallReveal';
+import { InningsBreak } from '@/components/InningsBreak';
+import { MatchSummary, SeriesView } from '@/components/MatchSummary';
 import { ServerRoom } from '@/multiplayer/roomTypes';
 import { WebcamHandTracker, WebcamHandTrackerHandle } from '@/components/WebcamHandTracker';
 import { hostRoom, joinRoom, P2PHandlers, P2PSession } from '@/multiplayer/p2p';
 import { KeyboardFallback } from '@/components/KeyboardFallback';
 import { GameMode, GameFormat, ThrowValue, TossCall, TossChoice } from '@/engine/types';
+import { ballChipClass, ballLabel, inningsOfTeam, summarizeInnings, throwsForSide } from '@/engine/stats';
+import { THROW_CAPTURE_MS } from '@/vision/capture';
+import { preloadHandLandmarker } from '@/vision/handLandmarker';
+import { sfx, unlockAudio, useMuted } from '@/lib/sfx';
 import {
   HelpCircle,
   X,
@@ -20,7 +27,10 @@ import {
   Keyboard,
   Copy,
   Check,
-  UserPlus,
+  Loader2,
+  Share2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 
 /* =========================================== */
@@ -29,11 +39,31 @@ import {
 type AppScreen = 'landing' | 'setup' | 'playing';
 type OpponentChoice = 'friend' | 'computer';
 
-const DISCONNECT_AFTER_MS = 15000;
+/** A player not heard from for this long is shown as away. */
+const DISCONNECT_AFTER_MS = 8000;
 /** Pause after a ball result before the next 3-2-1 begins */
-const RESULT_PAUSE_MS = 3000;
+const RESULT_PAUSE_MS = 2500;
 /** Pause before the very first countdown of a phase */
 const PHASE_PAUSE_MS = 1200;
+/** The innings-break card appears after the last ball has been shown (matches .animate-overlay-in) */
+const OVERLAY_DELAY_MS = 1400;
+/** How long the innings break lasts before the second innings starts by itself */
+const INNINGS_BREAK_MS = 8000;
+const KEYPAD_KEY = 'oddoreve-keypad';
+
+/** Remembers this tab's player id per room, so a refresh or dropped connection can rejoin the same seat. */
+function roomPlayerId(code: string): string {
+  const key = `oddoreve-room-${code}`;
+  try {
+    const saved = sessionStorage.getItem(key);
+    if (saved) return saved;
+    const id = `p_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    sessionStorage.setItem(key, id);
+    return id;
+  } catch {
+    return `p_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  }
+}
 
 export default function Home() {
   const {
@@ -42,6 +72,10 @@ export default function Home() {
     lastBallEvent,
     pendingThrows,
     ballCycle,
+    botLevel,
+    series,
+    setBotLevel,
+    loadBotLevel,
     setOpponentType,
     callToss,
     chooseToss,
@@ -51,22 +85,19 @@ export default function Home() {
     initMatch,
   } = useGameStore();
 
-  const { theme, toggleTheme } = useTheme();
-  const { profile, initProfile, createProfile, recordGame } = usePlayerProfile();
-
-  const [profileReady, setProfileReady] = useState(false);
-  useEffect(() => {
-    initProfile();
-    setProfileReady(true);
-  }, [initProfile]);
+  const { toggleTheme } = useTheme();
+  const [muted, toggleMute] = useMuted();
+  const { profile, initProfile, createProfile, updateName, recordGame } = usePlayerProfile();
 
   const [screen, setScreen] = useState<AppScreen>('landing');
   const [opponentChoice, setOpponentChoice] = useState<OpponentChoice | null>(null);
   const [showHowToPlay, setShowHowToPlay] = useState(false);
   const [playerName, setPlayerName] = useState('');
-  const [playerUsername, setPlayerUsername] = useState('');
   const [showNameModal, setShowNameModal] = useState(false);
   const [showTouchKeyboard, setShowTouchKeyboard] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  /** The match result the player hid to look at the field (shown again with RESULT). */
+  const [hiddenResultKey, setHiddenResultKey] = useState<string | null>(null);
 
   // Online (peer-to-peer) state
   const [activeRoom, setActiveRoom] = useState<ServerRoom | null>(null);
@@ -76,12 +107,16 @@ export default function Home() {
   const [joinError, setJoinError] = useState<string | null>(null);
   const [roomNotice, setRoomNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [ballCooldownRemaining, setBallCooldownRemaining] = useState(0);
   const [disconnectedNames, setDisconnectedNames] = useState<string[]>([]);
-  const [pendingRoomCode, setPendingRoomCode] = useState<string | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
-  const [countdownLabel, setCountdownLabel] = useState<string | null>(null);
-  const [lockedValue, setLockedValue] = useState<ThrowValue | null>(null);
+  /** "3" | "2" | "1" | "THROW" for the ball (cycle) whose countdown is running */
+  const [countdown, setCountdown] = useState<{ cycle: number; label: string } | null>(null);
+  /** Value locked for a ball (keypad or camera capture), tied to that ball's cycle */
+  const [locked, setLocked] = useState<{ cycle: number; value: ThrowValue } | null>(null);
+  /** Sightscreen: the opponent's video is hidden from the 3-2-1 until that ball is resolved. */
+  const [shutterCycle, setShutterCycle] = useState<number | null>(null);
+  /** This browser's part in the online room: the host runs the match, guests follow it. */
+  const [sessionRole, setSessionRole] = useState<'host' | 'guest' | null>(null);
 
   const sessionRef = useRef<P2PSession | null>(null);
   const trackerRef = useRef<WebcamHandTrackerHandle | null>(null);
@@ -91,25 +126,27 @@ export default function Home() {
   const manualThrowRef = useRef<{ cycle: number; value: ThrowValue } | null>(null);
   const countdownTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const reballSeenRef = useRef(0);
-
-  // Give both players a short pause to see the result before the next ball.
-  useEffect(() => {
-    if (!lastBallEvent || (match.phase !== 'innings1' && match.phase !== 'innings2')) {
-      setBallCooldownRemaining(0);
-      return;
-    }
-
-    const cooldownEndsAt = Date.now() + RESULT_PAUSE_MS;
-    const updateRemaining = () => {
-      setBallCooldownRemaining(Math.max(0, cooldownEndsAt - Date.now()));
-    };
-
-    updateRemaining();
-    const timer = window.setInterval(updateRemaining, 100);
-    return () => window.clearInterval(timer);
-  }, [ballCycle, lastBallEvent?.ballNumber, match.phase]);
+  const reballNoticeRef = useRef(0);
+  /** Room code from an invite link, waiting for the player to enter a name */
+  const pendingRoomCodeRef = useRef<string | null>(null);
+  /** The invite link is followed once, even when React runs mount effects twice (dev mode). */
+  const inviteHandledRef = useRef(false);
+  /** A room is being created or joined; ignores repeat clicks until it settles. */
+  const connectingRef = useRef(false);
+  /** Bumped by BACK, so a join that finishes after the player left is closed again. */
+  const connectGenRef = useRef(0);
+  /** performance.now() when THROW appeared for the current ball */
+  const throwAtRef = useRef(0);
+  /** Latest versions of callbacks used from timers and peer-to-peer events */
+  const runCountdownRef = useRef<(cycle: number, leadMs: number) => void>(() => {});
+  const leaveRoomLocallyRef = useRef<() => void>(() => {});
 
   /* ---------- peer-to-peer room plumbing ---------- */
+
+  const flashNotice = useCallback((text: string, ms = 3000) => {
+    setRoomNotice(text);
+    setTimeout(() => setRoomNotice((cur) => (cur === text ? null : cur)), ms);
+  }, []);
 
   // Push a room snapshot into local React/zustand state (only when it actually changed).
   const applyRoom = useCallback((room: ServerRoom, serverTime?: number) => {
@@ -122,8 +159,23 @@ export default function Home() {
       );
     }
     if (room.version === lastVersionRef.current) return;
+    const firstSnapshot = lastVersionRef.current === 0;
     lastVersionRef.current = room.version;
     setActiveRoom(room);
+
+    // Tell everyone when a ball was voided (but not about old re-balls when first joining).
+    const reball = room.reball;
+    if (reball && reball.count > reballNoticeRef.current) {
+      reballNoticeRef.current = reball.count;
+      if (!firstSnapshot) {
+        flashNotice(
+          reball.reason === 'rejoin'
+            ? `${reball.by} reconnected - this ball is thrown again`
+            : `RE-BALL! No hand seen from ${reball.by}. Keep your hand in the frame (or use keys 0-6).`,
+          3500
+        );
+      }
+    }
     if (room.match) {
       useGameStore.setState({
         match: room.match,
@@ -133,18 +185,23 @@ export default function Home() {
         opponentType: 'human',
       });
     }
-  }, []);
+  }, [flashNotice]);
 
+  // Cancels pending countdown timers. The label, sightscreen and lock belong to one ball
+  // (cycle), so they disappear by themselves when the next ball starts.
   const stopCountdown = useCallback(() => {
     countdownTimersRef.current.forEach(clearTimeout);
     countdownTimersRef.current = [];
-    setCountdownLabel(null);
   }, []);
 
-  const flashNotice = useCallback((text: string, ms = 3000) => {
-    setRoomNotice(text);
-    setTimeout(() => setRoomNotice((cur) => (cur === text ? null : cur)), ms);
-  }, []);
+  /** Forget everything shown for the current ball (new game, leaving a room). */
+  const clearBallUi = useCallback(() => {
+    stopCountdown();
+    setCountdown(null);
+    setShutterCycle(null);
+    setLocked(null);
+    setHiddenResultKey(null);
+  }, [stopCountdown]);
 
   // Latest values for timers/handlers that outlive a render
   const liveRef = useRef({
@@ -171,38 +228,56 @@ export default function Home() {
     [setPlayerThrow]
   );
 
-  // The synchronized 3-2-1. At the end we sample the camera's last 600ms (or use the keypad).
+  // The synchronized 3 - 2 - 1 - THROW!. The hand is read in a short window around THROW
+  // (see vision/capture.ts), or the keypad value locked for this ball is used.
   const runCountdown = useCallback(
     (cycle: number, leadMs: number) => {
       stopCountdown();
       const at = (ms: number, fn: () => void) => countdownTimersRef.current.push(setTimeout(fn, Math.max(0, ms)));
-      at(leadMs, () => setCountdownLabel('3'));
-      at(leadMs + 1000, () => setCountdownLabel('2'));
-      at(leadMs + 2000, () => setCountdownLabel('1'));
+      at(leadMs, () => {
+        setCountdown({ cycle, label: '3' });
+        setShutterCycle(cycle);
+        sfx.tick();
+      });
+      at(leadMs + 1000, () => {
+        setCountdown({ cycle, label: '2' });
+        sfx.tick();
+      });
+      at(leadMs + 2000, () => {
+        setCountdown({ cycle, label: '1' });
+        sfx.tick();
+      });
       at(leadMs + 3000, () => {
-        setCountdownLabel('GO');
+        throwAtRef.current = performance.now();
+        setCountdown({ cycle, label: 'THROW' });
+        sfx.go();
+      });
+      at(leadMs + 3000 + THROW_CAPTURE_MS, () => {
+        setCountdown(null);
         const live = liveRef.current;
         if (live.cycle !== cycle || !live.iAmActive || live.myThrowReady) return;
         const manual = manualThrowRef.current;
         const value =
-          manual && manual.cycle === cycle ? manual.value : trackerRef.current?.captureThrow() ?? null;
+          manual && manual.cycle === cycle
+            ? manual.value
+            : trackerRef.current?.captureThrow(throwAtRef.current) ?? null;
         if (value === null) {
-          // No clear hand: the ball is void for everyone and is thrown again (re-ball).
+          // No hand seen at all: the ball is void for everyone and is thrown again (re-ball).
           if (live.online) {
-            sessionRef.current?.send({ action: 'reball', cycle } as never);
+            sessionRef.current?.send({ action: 'reball', cycle, reason: 'no_hand' } as never);
           } else {
-            flashNotice('RE-BALL! No hand seen - show your hand to the camera', 3000);
+            flashNotice('RE-BALL! No hand seen. Keep your hand in the frame, or press 0-6 to use the keypad.', 3500);
             runCountdownRef.current(cycle, 1200);
           }
           return;
         }
+        setLocked({ cycle, value });
+        if (!manual || manual.cycle !== cycle) sfx.lock();
         submitThrow(value, cycle);
       });
-      at(leadMs + 3700, () => setCountdownLabel((l) => (l === 'GO' ? null : l)));
     },
     [stopCountdown, submitThrow, flashNotice]
   );
-  const runCountdownRef = useRef(runCountdown);
   useEffect(() => {
     runCountdownRef.current = runCountdown;
   }, [runCountdown]);
@@ -213,28 +288,31 @@ export default function Home() {
     playerIdRef.current = '';
     lastVersionRef.current = 0;
     reballSeenRef.current = 0;
-    stopCountdown();
+    reballNoticeRef.current = 0;
+    clearBallUi();
     setActiveRoom(null);
     setMyMultiplayerId('');
     setDisconnectedNames([]);
     setRemoteStream(null);
-  }, [stopCountdown]);
+    setSessionRole(null);
+  }, [clearBallUi]);
 
-  const p2pHandlers = useRef<P2PHandlers>({
+  const [p2pHandlers] = useState<P2PHandlers>(() => ({
     onRoom: (room, serverTime) => applyRoom(room, serverTime),
     onCountdown: (cycle, leadMs) => runCountdownRef.current(cycle, leadMs),
     onRemoteStream: (s) => setRemoteStream(s),
     onError: (message, fatal) => {
       if (fatal) {
         leaveRoomLocallyRef.current();
+        resetMatch();
         setScreen('landing');
         setJoinError(message);
       } else {
         flashNotice(message, 3500);
       }
     },
-  }).current;
-  const leaveRoomLocallyRef = useRef(leaveRoomLocally);
+    onNotice: (message) => flashNotice(message, 3500),
+  }));
   useEffect(() => {
     leaveRoomLocallyRef.current = leaveRoomLocally;
   }, [leaveRoomLocally]);
@@ -251,35 +329,15 @@ export default function Home() {
     return () => window.removeEventListener('beforeunload', onUnload);
   }, []);
 
-  // Remember ?room= from an invite link
+  // Browsers only play sound after a tap or key press.
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const fromUrl = params.get('room')?.trim().toLowerCase() || null;
-    if (fromUrl) setPendingRoomCode(fromUrl);
+    window.addEventListener('pointerdown', unlockAudio);
+    window.addEventListener('keydown', unlockAudio);
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
+    };
   }, []);
-
-  useEffect(() => {
-    if (!pendingRoomCode || !profileReady || activeRoom) return;
-    const p = usePlayerProfile.getState().profile;
-    if (!p) {
-      // need a name first; the name modal continues the join
-      setOpponentChoice('friend');
-      setShowNameModal(true);
-      return;
-    }
-    const code = pendingRoomCode;
-    setPendingRoomCode(null);
-    handleJoinFriendMatch(code, p.name);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingRoomCode, profileReady]);
-
-  // Sync profile if available
-  useEffect(() => {
-    if (profile) {
-      setPlayerName((prev) => (prev !== profile.name ? profile.name : prev));
-      setPlayerUsername((prev) => (prev !== (profile.username || '') ? profile.username || '' : prev));
-    }
-  }, [profile?.name, profile?.username]);
 
   /* ---------- derived view-model ---------- */
 
@@ -295,20 +353,40 @@ export default function Home() {
   const isBaseball = match.mode === 'baseball';
   const is2v2 = match.format === '2v2';
   const isInnings = match.phase === 'innings1' || match.phase === 'innings2';
+  const resultKey = match.phase === 'match_over' ? `${match.ballHistory.length}:${match.result?.marginText ?? ''}` : null;
 
-  // Record game outcome once when the match ends
+  // Record the game in the profile once when the match ends, with a win/lose sound.
   const recordedKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (match.phase !== 'match_over' || !match.result) {
+    if (!resultKey || !match.result) {
       recordedKeyRef.current = null;
       return;
     }
-    const key = `${match.ballHistory.length}:${match.result.marginText}`;
-    if (recordedKeyRef.current === key) return;
-    recordedKeyRef.current = key;
-    recordGame(match.result.winnerTeamId === myTeam.id);
+    if (recordedKeyRef.current === resultKey) return;
+    recordedKeyRef.current = resultKey;
+    const won = match.result.winnerTeamId === myTeam.id;
+    const tie = match.result.winnerTeamId === 'tie' || match.result.winnerTeamId === null;
+    const mine = summarizeInnings(match, inningsOfTeam(match, myTeam.id));
+    recordGame({ won, runs: mine?.score ?? 0, sixes: mine?.sixes ?? 0 });
+    if (won) sfx.win();
+    else if (!tie) sfx.lose();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [match.phase, match.result?.marginText, match.ballHistory.length, myTeam.id]);
+  }, [resultKey, myTeam.id]);
+
+  // A sound for each ball result (once per ball).
+  const ballSoundKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!lastBallEvent) return;
+    const key = `${lastBallEvent.innings}:${lastBallEvent.ballNumber}:${match.ballHistory.length}`;
+    if (ballSoundKeyRef.current === key) return;
+    ballSoundKeyRef.current = key;
+    if (lastBallEvent.isOut) sfx.out();
+    else if (lastBallEvent.isStrike) sfx.strike();
+    else sfx.runs(lastBallEvent.runsScored);
+  }, [lastBallEvent, match.ballHistory.length]);
+
+  const playerName2 = (id?: string) =>
+    [...match.teamA.players, ...match.teamB.players].find((p) => p.id === id)?.name;
 
   const myName = activeRoom
     ? myPlayer?.name || 'YOU'
@@ -337,28 +415,49 @@ export default function Home() {
 
   const myThrowReady = pendingThrows[myKey] !== null;
   const oppThrowReady = pendingThrows[oppKey] !== null;
-  const isBallCooldown = ballCooldownRemaining > 0;
+  const lockedValue = locked && locked.cycle === ballCycle ? locked.value : null;
+  const countdownLabel = countdown && countdown.cycle === ballCycle ? countdown.label : null;
+  const shutterDown = shutterCycle === ballCycle;
+  // Between balls (result on screen, next countdown not started yet)
+  const showNextBall = isInnings && Boolean(lastBallEvent) && !countdownLabel && lockedValue === null;
 
-  const oppDisplayedThrow = lastBallEvent
-    ? myTeamBatting
-      ? lastBallEvent.bowlerThrow
-      : lastBallEvent.batterThrow
+  // Whose side batted on the last ball (from the ball itself, so it is right after innings change too)
+  const lastThrows = lastBallEvent ? throwsForSide(lastBallEvent, myTeam) : null;
+  const lastIBatted = lastThrows?.sideBatted ?? false;
+  // The opponent's last throw. Hidden while the next ball is being thrown.
+  const oppDisplayedThrow = lastThrows && !shutterDown ? lastThrows.theirs : null;
+
+  // Big result card right after a ball: until the next countdown starts, and not again after a re-ball.
+  const cycleIsReball = activeRoom?.reball?.cycle !== undefined && activeRoom.reball.cycle === ballCycle;
+  const showReveal =
+    Boolean(lastBallEvent) &&
+    !cycleIsReball &&
+    shutterCycle !== ballCycle &&
+    (isInnings ? !countdownLabel : match.phase === 'innings_break' || match.phase === 'match_over');
+
+  const seriesSource = activeRoom ? activeRoom.series : opponentType === 'computer' ? series : null;
+  const seriesView: SeriesView | null = seriesSource
+    ? {
+        mine: myTeamId === 'team_a' ? seriesSource.teamA : seriesSource.teamB,
+        theirs: myTeamId === 'team_a' ? seriesSource.teamB : seriesSource.teamA,
+        ties: seriesSource.ties,
+      }
     : null;
 
-  liveRef.current = {
-    cycle: ballCycle,
-    phase: match.phase,
-    iAmActive,
-    myThrowReady,
-    online: Boolean(activeRoom),
-  };
+  useLayoutEffect(() => {
+    liveRef.current = {
+      cycle: ballCycle,
+      phase: match.phase,
+      iAmActive,
+      myThrowReady,
+      online: Boolean(activeRoom),
+    };
+  });
 
   // Each new ball (or toss throw) -> clear any keypad lock and schedule the next 3-2-1.
   // Local games run it directly; in online games the host decides and tells everyone.
-  const sessionRole = sessionRef.current?.role ?? null;
   useEffect(() => {
     manualThrowRef.current = null;
-    setLockedValue(null);
     stopCountdown();
     if (screen !== 'playing') return;
     if (match.phase !== 'toss_throw' && match.phase !== 'innings1' && match.phase !== 'innings2') return;
@@ -384,22 +483,53 @@ export default function Home() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ballCycle, match.phase, screen, activeRoom?.stage, sessionRole]);
 
-  // Tell both players when a ball was voided
-  const reballCount = activeRoom?.reball?.count ?? 0;
+  // The second innings starts by itself after the break (online the host starts it for everyone).
   useEffect(() => {
-    if (activeRoom?.reball && reballCount > 0) {
-      flashNotice(`RE-BALL! ${activeRoom.reball.by} showed no clear hand - throw again`, 3500);
-    }
+    if (screen !== 'playing' || match.phase !== 'innings_break') return;
+    if (activeRoom && sessionRole !== 'host') return;
+    const id = setTimeout(() => {
+      if (liveRef.current.online) sessionRef.current?.send({ action: 'start_innings_2' } as never);
+      else useGameStore.getState().startSecondInnings();
+    }, OVERLAY_DELAY_MS + INNINGS_BREAK_MS);
+    return () => clearTimeout(id);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reballCount]);
+  }, [screen, match.phase, activeRoom?.stage, sessionRole]);
+
+  // Warm up the hand model while players pick a mode or wait in the lobby.
+  useEffect(() => {
+    if (screen !== 'landing') preloadHandLandmarker();
+  }, [screen]);
 
   // Copy shareable link
   const handleCopyInviteLink = () => {
     if (!activeRoom) return;
     const shareUrl = `${window.location.origin}?room=${activeRoom.code}`;
-    navigator.clipboard?.writeText(shareUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    const done = () => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    };
+    if (!navigator.clipboard) {
+      flashNotice(`Copy this link: ${shareUrl}`, 8000);
+      return;
+    }
+    navigator.clipboard.writeText(shareUrl).then(done, () => flashNotice(`Copy this link: ${shareUrl}`, 8000));
+  };
+
+  // Phone share sheet when there is one, otherwise copy the link
+  const handleShareInvite = async () => {
+    if (!activeRoom) return;
+    const url = `${window.location.origin}?room=${activeRoom.code}`;
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'ODDOREVE',
+          text: `Play hand cricket with me! Room ${activeRoom.code.toUpperCase()}`,
+          url,
+        });
+      } catch {}
+      return;
+    }
+    handleCopyInviteLink();
   };
 
   /* ---------- handlers (local or online) ---------- */
@@ -407,8 +537,36 @@ export default function Home() {
   // Keypad: lock a value for this ball; it is submitted when the countdown ends.
   const handlePlayerThrow = (val: ThrowValue) => {
     if (!iAmActive || myThrowReady) return;
+    if (!isInnings && match.phase !== 'toss_throw' && match.phase !== 'toss_call') return;
     manualThrowRef.current = { cycle: ballCycle, value: val };
-    setLockedValue(val);
+    setLocked({ cycle: ballCycle, value: val });
+    sfx.lock();
+  };
+  const handlePlayerThrowRef = useRef(handlePlayerThrow);
+  useEffect(() => {
+    handlePlayerThrowRef.current = handlePlayerThrow;
+  });
+
+  // Keyboard shortcuts: 0-6 lock a throw for the current ball (same as the touch keypad).
+  useEffect(() => {
+    if (screen !== 'playing') return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      if (!/^[0-6]$/.test(e.key)) return;
+      handlePlayerThrowRef.current(Number(e.key) as ThrowValue);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [screen]);
+
+  const toggleKeypad = () => {
+    const next = !showTouchKeyboard;
+    setShowTouchKeyboard(next);
+    try {
+      localStorage.setItem(KEYPAD_KEY, next ? '1' : '0');
+    } catch {}
   };
 
   const handleCallToss = (callerTeamId: string, call: TossCall) => {
@@ -428,10 +586,18 @@ export default function Home() {
 
   const handlePlayAgain = () => {
     if (activeRoom) {
+      setHiddenResultKey(null);
       sessionRef.current?.send({ action: 'reset' } as never);
     } else {
-      resetMatch();
-      initMatch({ mode: match.mode, format: match.format, opponentType });
+      clearBallUi();
+      initMatch({
+        mode: match.mode,
+        format: match.format,
+        opponentType,
+        teamAName: match.teamA.name,
+        teamBName: match.teamB.name,
+        keepSeries: true,
+      });
     }
   };
 
@@ -441,8 +607,9 @@ export default function Home() {
   function handleStartComputerGame(mode: GameMode, format: GameFormat) {
     const name = playerName.trim() || profile?.name || 'You';
     if (!profile) {
-      createProfile(name, playerUsername);
+      createProfile(name);
     }
+    clearBallUi();
     setOpponentType('computer');
     initMatch({
       mode,
@@ -456,30 +623,42 @@ export default function Home() {
 
   // Host a room (this browser becomes the room) and wait for friends in the lobby
   async function handleCreateFriendRoom(mode: GameMode, format: GameFormat) {
+    if (connectingRef.current) return;
     const name = playerName.trim() || profile?.name || 'You';
     if (!profile) {
-      createProfile(name, playerUsername);
+      createProfile(name);
     }
     setJoinError(null);
     setIsJoiningRoom(true);
+    connectingRef.current = true;
+    const gen = connectGenRef.current;
     try {
       lastVersionRef.current = 0;
       const session = await hostRoom({ playerName: name, mode, format }, p2pHandlers);
+      if (gen !== connectGenRef.current) {
+        session.close();
+        return;
+      }
       sessionRef.current = session;
       playerIdRef.current = session.playerId;
       session.setLocalStream(localStreamRef.current);
+      setSessionRole('host');
       setMyMultiplayerId(session.playerId);
       setOpponentType('human');
       setScreen('playing');
     } catch (err) {
-      setJoinError(err instanceof Error ? err.message : 'Could not create the room');
+      if (gen === connectGenRef.current) {
+        setJoinError(err instanceof Error ? err.message : 'Could not create the room');
+      }
     } finally {
+      connectingRef.current = false;
       setIsJoiningRoom(false);
     }
   }
 
   // Join a friend's room by code
   async function handleJoinFriendMatch(code: string, nameOverride?: string) {
+    if (connectingRef.current) return;
     const trimmed = code.trim().toLowerCase();
     if (!trimmed) {
       setJoinError('Please enter a room code');
@@ -487,28 +666,41 @@ export default function Home() {
     }
     setIsJoiningRoom(true);
     setJoinError(null);
+    connectingRef.current = true;
+    const gen = connectGenRef.current;
     const name = nameOverride || playerName.trim() || profile?.name || 'Friend';
     try {
       lastVersionRef.current = 0;
-      const playerId = `p_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+      const playerId = roomPlayerId(trimmed);
       playerIdRef.current = playerId;
       const session = await joinRoom({ code: trimmed, playerName: name, playerId }, p2pHandlers);
+      if (gen !== connectGenRef.current) {
+        session.close();
+        return;
+      }
       sessionRef.current = session;
       session.setLocalStream(localStreamRef.current);
+      setSessionRole('guest');
       setMyMultiplayerId(session.playerId);
       setOpponentType('human');
       setScreen('playing');
     } catch (err) {
+      if (gen !== connectGenRef.current) return;
       playerIdRef.current = '';
+      lastVersionRef.current = 0;
+      setActiveRoom(null);
       setJoinError(err instanceof Error ? err.message : 'Failed to join room');
       setOpponentChoice('friend');
       setScreen((s) => (s === 'landing' ? 'setup' : s));
     } finally {
+      connectingRef.current = false;
       setIsJoiningRoom(false);
     }
   }
 
   function handleBackToLanding() {
+    connectGenRef.current += 1;
+    setConfirmLeave(false);
     leaveRoomLocally();
     resetMatch();
     setScreen('landing');
@@ -519,8 +711,51 @@ export default function Home() {
     } catch {}
   }
 
+  // On load: read the saved profile and settings, then follow an invite link (?room=code).
+  // All of these live in browser storage/URL, which only exist after hydration.
+  useEffect(() => {
+    initProfile();
+    loadBotLevel();
+    /* eslint-disable react-hooks/set-state-in-effect -- one-time setup from browser storage and the invite link */
+    try {
+      if (localStorage.getItem(KEYPAD_KEY) === '1') setShowTouchKeyboard(true);
+    } catch {}
+    if (inviteHandledRef.current) return;
+    inviteHandledRef.current = true;
+    const code = new URLSearchParams(window.location.search).get('room')?.trim().toLowerCase();
+    if (!code) return;
+    const p = usePlayerProfile.getState().profile;
+    if (p) {
+      handleJoinFriendMatch(code, p.name);
+      return;
+    }
+    // Need a name first; saving the name modal continues the join.
+    pendingRoomCodeRef.current = code;
+    setOpponentChoice('friend');
+    setShowNameModal(true);
+    /* eslint-enable react-hooks/set-state-in-effect */
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Leaving a match in progress asks first (online it ends the game for the others).
+  const matchInProgress = activeRoom
+    ? activeRoom.stage === 'playing'
+    : match.ballHistory.length > 0 && match.phase !== 'match_over';
+  const requestLeave = () => {
+    if (matchInProgress) setConfirmLeave(true);
+    else handleBackToLanding();
+  };
+
   // ===================== LANDING PAGE =====================
   if (screen === 'landing') {
+    const stats = profile
+      ? [
+          { label: 'Played', value: profile.gamesPlayed },
+          { label: 'Won', value: profile.gamesWon },
+          { label: 'Best', value: profile.highScore ?? 0 },
+          { label: 'Streak', value: `${profile.streak ?? 0}${(profile.streak ?? 0) >= 3 ? '🔥' : ''}` },
+        ]
+      : null;
     return (
       <div className="min-h-screen flex flex-col bg-[var(--bg-primary)]">
         {/* Top Header */}
@@ -535,6 +770,14 @@ export default function Home() {
           </div>
 
           <div className="flex items-center gap-3">
+            <button
+              onClick={toggleMute}
+              className="w-8 h-8 flex items-center justify-center border-2 border-black bg-[var(--bg-secondary)] text-[var(--text-primary)] shadow-[2px_2px_0_0_#000]"
+              aria-label={muted ? 'Turn sound on' : 'Mute sound'}
+              title={muted ? 'Sound off' : 'Sound on'}
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
             <button
               onClick={toggleTheme}
               className="theme-toggle"
@@ -595,6 +838,15 @@ export default function Home() {
               </div>
             </div>
 
+            {joinError && (
+              <div className="relative z-10 mt-6 w-full max-w-sm sm:max-w-md mx-auto p-2 bg-[#ff3b30] text-white border-2 border-black font-num text-xs font-bold shadow-[2px_2px_0_0_#000] flex items-start justify-between gap-2">
+                <span>⚠️ {joinError}</span>
+                <button onClick={() => setJoinError(null)} aria-label="Dismiss" className="flex-shrink-0">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {/* Main Action Buttons */}
             <div className="relative z-10 mt-8 w-full max-w-sm sm:max-w-md mx-auto space-y-3.5 animate-slide-up" style={{ animationDelay: '0.15s' }}>
               <button
@@ -634,23 +886,31 @@ export default function Home() {
               </button>
             </div>
 
-            {/* Profile record pill */}
-            {profile && (
-              <div className="relative z-10 mt-4 animate-slide-up" style={{ animationDelay: '0.3s' }}>
-                <button
-                  onClick={() => setShowNameModal(true)}
-                  className="bg-[var(--bg-secondary)] border-2 border-black px-3 py-1.5 flex items-center gap-2 shadow-[2px_2px_0_0_#000] cursor-pointer hover:bg-[var(--accent-yellow)] transition-colors"
-                  title="Click to edit name"
-                >
-                  <span className="w-2 h-2 rounded-full bg-[var(--accent-lime)]" />
-                  <span className="font-num text-xs font-bold text-[var(--text-primary)]">
-                    {profile.name} {profile.username ? `@${profile.username}` : ''}
-                  </span>
-                  <span className="font-num text-[10px] text-[var(--text-muted)]">
-                    ({profile.gamesWon}W / {profile.gamesPlayed}P)
-                  </span>
-                  <span className="text-[10px] text-[var(--text-muted)] underline ml-1">Edit</span>
-                </button>
+            {/* Profile card: name + record */}
+            {profile && stats && (
+              <div className="relative z-10 mt-5 w-full max-w-sm sm:max-w-md animate-slide-up" style={{ animationDelay: '0.3s' }}>
+                <div className="bg-[var(--bg-secondary)] border-3 border-black shadow-[3px_3px_0_0_#000]">
+                  <button
+                    onClick={() => {
+                      setPlayerName(profile.name);
+                      setShowNameModal(true);
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-1.5 border-b-2 border-black cursor-pointer hover:bg-[var(--accent-yellow)] transition-colors text-left"
+                    title="Change your name"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-[var(--accent-lime)] border border-black" />
+                    <span className="font-num text-xs font-black text-[var(--text-primary)] flex-1 truncate">{profile.name}</span>
+                    <span className="font-num text-[10px] text-[var(--text-muted)] underline">Edit name</span>
+                  </button>
+                  <div className="grid grid-cols-4 divide-x-2 divide-black">
+                    {stats.map((s) => (
+                      <div key={s.label} className="px-1 py-1.5 text-center">
+                        <div className="font-display text-lg leading-none text-[var(--text-primary)]">{s.value}</div>
+                        <div className="font-num text-[9px] uppercase font-bold text-[var(--text-muted)] mt-0.5">{s.label}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -660,7 +920,7 @@ export default function Home() {
             <div className="marquee-content">
               <span>YOUR CAMERA IS THE UMPIRE</span>
               <span>•</span>
-              <span>1 TO 6 RUNS</span>
+              <span>THROW 0 TO 6</span>
               <span>•</span>
               <span>NO SIGN UP</span>
               <span>•</span>
@@ -675,36 +935,56 @@ export default function Home() {
         </main>
 
         {/* Modals */}
+        {isJoiningRoom && (
+          <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+            <div className="nb-card bg-white p-5 max-w-xs w-full border-4 border-black shadow-[6px_6px_0_0_#000] text-center text-black">
+              <Loader2 className="w-6 h-6 animate-spin mx-auto mb-2" />
+              <p className="font-display text-sm">JOINING YOUR FRIEND&apos;S ROOM...</p>
+              <p className="font-num text-[10px] text-black/70 mt-1">This can take a few seconds.</p>
+            </div>
+          </div>
+        )}
         {showHowToPlay && <HowToPlayModal onClose={() => setShowHowToPlay(false)} />}
         {showNameModal && (
           <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
             <div className="nb-card bg-white p-5 max-w-sm w-full border-4 border-black shadow-[6px_6px_0_0_#000] animate-bounce-in">
-              <h3 className="font-display text-lg mb-2 text-black">YOUR PLAYER NAME</h3>
-              <input
-                type="text"
-                value={playerName}
-                onChange={(e) => setPlayerName(e.target.value)}
-                placeholder="Enter name"
-                className="w-full border-3 border-black p-2 font-display text-base mb-3 bg-white text-black"
-                maxLength={14}
-                autoFocus
-              />
-              <button
-                onClick={() => {
-                  const saved = createProfile(playerName.trim() || 'Player', playerUsername);
+              <div className="flex items-center justify-between mb-2">
+                <h3 className="font-display text-lg text-black">YOUR PLAYER NAME</h3>
+                {profile && (
+                  <button onClick={() => setShowNameModal(false)} aria-label="Close" className="text-black">
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const name = playerName.trim() || 'Player';
+                  if (profile) updateName(name);
+                  const saved = profile ? { ...profile, name } : createProfile(name);
                   setShowNameModal(false);
-                  if (pendingRoomCode) {
-                    const code = pendingRoomCode;
-                    setPendingRoomCode(null);
+                  if (pendingRoomCodeRef.current) {
+                    const code = pendingRoomCodeRef.current;
+                    pendingRoomCodeRef.current = null;
                     handleJoinFriendMatch(code, saved.name);
                   } else if (opponentChoice) {
                     setScreen('setup');
                   }
                 }}
-                className="nb-btn nb-btn--lime w-full text-sm border-3"
               >
-                SAVE & CONTINUE →
-              </button>
+                <input
+                  type="text"
+                  value={playerName}
+                  onChange={(e) => setPlayerName(e.target.value)}
+                  placeholder="Enter name"
+                  className="w-full border-3 border-black p-2 font-display text-base mb-3 bg-white text-black"
+                  maxLength={14}
+                  autoFocus
+                />
+                <button type="submit" className="nb-btn nb-btn--lime w-full text-sm border-3">
+                  SAVE & CONTINUE →
+                </button>
+              </form>
             </div>
           </div>
         )}
@@ -714,6 +994,13 @@ export default function Home() {
 
   // ===================== SETUP SCREEN =====================
   if (screen === 'setup') {
+    const vsComputer = opponentChoice === 'computer';
+    const modes: { mode: GameMode; format: GameFormat; emoji: string; title: string; text: string; cls: string }[] = [
+      { mode: 'cricket', format: '1v1', emoji: '🏏', title: 'CRICKET 1v1', text: 'Classic hand cricket. Same number = OUT!', cls: 'nb-btn--yellow' },
+      { mode: 'cricket', format: '2v2', emoji: '🏏', title: 'CRICKET 2v2', text: 'Two batters a side. Both must be out.', cls: 'nb-btn--pink' },
+      { mode: 'baseball', format: '1v1', emoji: '⚾', title: 'BASEBALL 1v1', text: 'One apart = strike. 3 strikes = out. Same = double!', cls: 'nb-btn--blue' },
+      { mode: 'baseball', format: '2v2', emoji: '⚾', title: 'BASEBALL 2v2', text: 'Baseball rules with two players a side.', cls: 'nb-btn--ghost' },
+    ];
     return (
       <div className="min-h-screen flex flex-col bg-[var(--bg-primary)]">
         <header className="w-full flex items-center justify-between px-4 sm:px-6 py-2.5 border-b-4 border-black bg-[var(--bg-secondary)] select-none">
@@ -734,11 +1021,11 @@ export default function Home() {
               <div className="nb-win-bar">
                 <div className="nb-dots"><i /><i /><i /></div>
                 <span className="font-num text-xs uppercase font-bold tracking-wider text-[var(--text-secondary)]">
-                  {opponentChoice === 'computer' ? '🤖 vs Computer' : '👥 vs Friend'} — Select Mode
+                  {vsComputer ? '🤖 vs Computer' : '👥 vs Friend'} — Select Mode
                 </span>
               </div>
 
-              <div className="p-6 space-y-3.5">
+              <div className="p-5 sm:p-6 space-y-3">
                 <h2 className="font-display text-2xl font-black text-[var(--text-primary)] text-center mb-1">
                   CHOOSE YOUR MODE
                 </h2>
@@ -749,95 +1036,66 @@ export default function Home() {
                   </div>
                 )}
 
-                {/* Cricket 1v1 */}
-                <button
-                  onClick={() => {
-                    if (opponentChoice === 'friend') {
-                      handleCreateFriendRoom('cricket', '1v1');
-                    } else {
-                      handleStartComputerGame('cricket', '1v1');
-                    }
-                  }}
-                  className="nb-btn nb-btn--yellow w-full text-left flex items-center justify-between border-3"
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl">🏏</span>
-                    <div>
-                      <div className="text-base font-display">CRICKET 1v1</div>
-                      <div className="text-[10px] font-num font-normal opacity-80">Classic hand cricket. Equal throw = OUT!</div>
+                {/* Computer difficulty */}
+                {vsComputer && (
+                  <div>
+                    <div className="font-num text-[11px] font-black uppercase text-[var(--text-primary)] mb-1">Computer level</div>
+                    <div className="grid grid-cols-2 border-3 border-black shadow-[2px_2px_0_0_#000]" role="radiogroup" aria-label="Computer level">
+                      {([
+                        { level: 'casual', title: 'CASUAL', text: 'Throws at random' },
+                        { level: 'pro', title: 'PRO', text: 'Learns your habits' },
+                      ] as const).map((o, i) => (
+                        <button
+                          key={o.level}
+                          role="radio"
+                          aria-checked={botLevel === o.level}
+                          onClick={() => setBotLevel(o.level)}
+                          className={`px-3 py-2 text-left cursor-pointer ${i === 0 ? 'border-r-3 border-black' : ''} ${
+                            botLevel === o.level ? 'bg-black text-white' : 'bg-white text-black hover:bg-[#ffd60a]'
+                          }`}
+                        >
+                          <div className="font-display text-sm flex items-center gap-1.5">
+                            {botLevel === o.level && <Check className="w-3.5 h-3.5" />}
+                            {o.title}
+                          </div>
+                          <div className="font-num text-[10px] opacity-80">{o.text}</div>
+                        </button>
+                      ))}
                     </div>
                   </div>
-                  <ChevronRight className="w-5 h-5" />
-                </button>
+                )}
 
-                {/* Cricket 2v2 */}
-                <button
-                  onClick={() => {
-                    if (opponentChoice === 'friend') {
-                      handleCreateFriendRoom('cricket', '2v2');
-                    } else {
-                      handleStartComputerGame('cricket', '2v2');
-                    }
-                  }}
-                  className="nb-btn nb-btn--pink w-full text-left flex items-center justify-between border-3"
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl">🏏</span>
-                    <div>
-                      <div className="text-base font-display">CRICKET 2v2</div>
-                      <div className="text-[10px] font-num font-normal opacity-80">Both batters out. 4 active player boxes!</div>
+                {modes.map((m) => (
+                  <button
+                    key={`${m.mode}-${m.format}`}
+                    onClick={() => {
+                      if (vsComputer) handleStartComputerGame(m.mode, m.format);
+                      else handleCreateFriendRoom(m.mode, m.format);
+                    }}
+                    className={`nb-btn ${m.cls} w-full text-left flex items-center justify-between border-3`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="text-2xl">{m.emoji}</span>
+                      <div>
+                        <div className="text-base font-display">{m.title}</div>
+                        <div className="text-[10px] font-num font-normal opacity-80">{m.text}</div>
+                      </div>
                     </div>
-                  </div>
-                  <ChevronRight className="w-5 h-5" />
-                </button>
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                ))}
 
-                {/* Baseball 1v1 */}
-                <button
-                  onClick={() => {
-                    if (opponentChoice === 'friend') {
-                      handleCreateFriendRoom('baseball', '1v1');
-                    } else {
-                      handleStartComputerGame('baseball', '1v1');
-                    }
-                  }}
-                  className="nb-btn nb-btn--blue w-full text-left flex items-center justify-between border-3"
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl">⚾</span>
-                    <div>
-                      <div className="text-base font-display">BASEBALL 1v1</div>
-                      <div className="text-[10px] font-num font-normal opacity-80">Diff of 1 = Strike! 3 Strikes = Out! Equal = Double!</div>
-                    </div>
-                  </div>
-                  <ChevronRight className="w-5 h-5" />
-                </button>
-
-                {/* Baseball 2v2 */}
-                <button
-                  onClick={() => {
-                    if (opponentChoice === 'friend') {
-                      handleCreateFriendRoom('baseball', '2v2');
-                    } else {
-                      handleStartComputerGame('baseball', '2v2');
-                    }
-                  }}
-                  className="nb-btn nb-btn--ghost w-full text-left flex items-center justify-between border-3"
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl">⚾</span>
-                    <div>
-                      <div className="text-base font-display">BASEBALL 2v2</div>
-                      <div className="text-[10px] font-num font-normal opacity-80">2v2 Baseball diamond match. 4 player boxes!</div>
-                    </div>
-                  </div>
-                  <ChevronRight className="w-5 h-5" />
-                </button>
+                {!vsComputer && (
+                  <p className="font-num text-[10px] text-[var(--text-muted)] text-center">
+                    Picking a mode opens a room and gives you a link to send your friend.
+                  </p>
+                )}
 
                 {/* Join Existing Friend Room Section */}
-                {opponentChoice === 'friend' && (
+                {!vsComputer && (
                   <div className="pt-3 border-t-2 border-black/20 space-y-2">
-                    <div className="font-num text-xs font-black uppercase text-black">
-                      OR JOIN FRIEND'S ROOM CODE:
+                    <div className="font-num text-xs font-black uppercase text-[var(--text-primary)]">
+                      OR JOIN A FRIEND&apos;S ROOM CODE:
                     </div>
                     <div className="flex gap-2">
                       <input
@@ -845,14 +1103,17 @@ export default function Home() {
                         value={joinCodeInput}
                         onChange={(e) => setJoinCodeInput(e.target.value.toLowerCase())}
                         onKeyDown={(e) => e.key === 'Enter' && handleJoinFriendMatch(joinCodeInput)}
-                        placeholder="e.g. fs9mcg"
-                        className="flex-1 border-3 border-black p-2 font-mono text-base uppercase bg-white text-black font-bold focus:outline-none shadow-[2px_2px_0_0_#000] text-center"
+                        placeholder="e.g. fs9mc"
+                        className="flex-1 min-w-0 border-3 border-black p-2 font-mono text-base uppercase bg-white text-black font-bold focus:outline-none shadow-[2px_2px_0_0_#000] text-center"
                         maxLength={8}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                       />
                       <button
                         onClick={() => handleJoinFriendMatch(joinCodeInput)}
                         disabled={isJoiningRoom}
-                        className="px-4 py-2 bg-[#a3f23d] border-3 border-black font-display text-xs font-black uppercase shadow-[2px_2px_0_0_#000] cursor-pointer disabled:opacity-50"
+                        className="px-4 py-2 bg-[#a3f23d] text-black border-3 border-black font-display text-xs font-black uppercase shadow-[2px_2px_0_0_#000] cursor-pointer disabled:opacity-50"
                       >
                         {isJoiningRoom ? 'JOINING...' : 'JOIN →'}
                       </button>
@@ -876,7 +1137,10 @@ export default function Home() {
         copied={copied}
         notice={roomNotice}
         disconnectedNames={disconnectedNames}
+        remoteStream={remoteStream}
+        onStream={handleLocalStream}
         onCopy={handleCopyInviteLink}
+        onShare={handleShareInvite}
         onStart={handleStartRoomMatch}
         onLeave={handleBackToLanding}
       />
@@ -884,420 +1148,410 @@ export default function Home() {
   }
 
   // ===================== PLAYING / GAME SCREEN =====================
-  // Full-width stadium layout with zero side gaps & zero vertical scrolling
+  // The whole screen fits the viewport: the arena takes whatever height is left.
+  const stripInnings = match.innings2 && match.phase !== 'innings1' ? match.innings2 : match.innings1;
+  const stripEvents = stripInnings.events;
+  const roleWord = isBaseball ? 'PITCH' : 'BOWL';
+  const showSummary = match.phase === 'match_over' && resultKey !== hiddenResultKey;
+
+  const myTracker = (
+    <WebcamHandTracker
+      ref={trackerRef}
+      playerLabel={myName}
+      countdownLabel={countdownLabel}
+      lockedValue={lockedValue}
+      showNextBall={showNextBall}
+      hint={isInnings && !iAmActive ? 'Not your ball - cheer on your teammate' : null}
+      onStream={handleLocalStream}
+    />
+  );
+
   return (
-    <div className="h-screen max-h-screen overflow-hidden flex flex-col justify-between bg-[#0e131a] p-1.5 sm:p-2.5 relative select-none">
+    <div className="h-dvh overflow-hidden flex flex-col bg-[#0e131a] relative select-none">
       {/* Stadium Pitch down the center */}
       <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-full max-w-5xl bg-[#d4a373] dark:bg-[#583e26] border-x-4 border-black pointer-events-none z-0">
         {match.mode === 'cricket' ? (
           <>
-            {/* Cricket Stumps at the top */}
-            <div className="absolute top-1.5 left-1/2 -translate-x-1/2 flex items-center gap-1.5 opacity-80">
+            <div className="absolute bottom-1.5 left-1/2 -translate-x-1/2 flex items-center gap-1.5 opacity-60">
               <div className="w-1.5 h-5 bg-black dark:bg-white rounded-t-sm" />
               <div className="w-1.5 h-5 bg-black dark:bg-white rounded-t-sm" />
               <div className="w-1.5 h-5 bg-black dark:bg-white rounded-t-sm" />
             </div>
-            {/* Bowling Crease */}
-            <div className="absolute top-7 left-0 right-0 h-1 bg-white/70" />
-            {/* Cricket Stumps at the bottom */}
-            <div className="absolute bottom-1.5 left-1/2 -translate-x-1/2 flex items-center gap-1.5 opacity-80">
-              <div className="w-1.5 h-5 bg-black dark:bg-white rounded-t-sm" />
-              <div className="w-1.5 h-5 bg-black dark:bg-white rounded-t-sm" />
-              <div className="w-1.5 h-5 bg-black dark:bg-white rounded-t-sm" />
-            </div>
-            <div className="absolute bottom-7 left-0 right-0 h-1 bg-white/70" />
+            <div className="absolute bottom-7 left-0 right-0 h-1 bg-white/60" />
           </>
         ) : (
           <>
-            {/* Baseball Diamond Visuals */}
-            <div className="absolute top-3 left-1/2 -translate-x-1/2 w-5 h-5 bg-white border-2 border-black rotate-45 shadow-[1px_1px_0_#000]" />
             <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-10 h-2.5 bg-white border-2 border-black shadow-[1px_1px_0_#000]" />
-            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center">
-              <div className="w-6 h-3 bg-white border-2 border-black border-b-0 shadow-[1px_1px_0_#000]" />
-              <div className="w-0 h-0 border-l-[12px] border-l-transparent border-r-[12px] border-r-transparent border-t-[8px] border-t-white" />
-            </div>
             <div className="absolute top-6 left-1/4 bottom-6 w-0.5 bg-white/40 -rotate-12" />
             <div className="absolute top-6 right-1/4 bottom-6 w-0.5 bg-white/40 rotate-12" />
           </>
         )}
       </div>
 
-      {/* Floating Desktop Room Invite Pill (when in multiplayer) */}
-      {activeRoom && (
-        <div className="hidden lg:flex items-center gap-2 absolute right-4 top-3 bg-black/80 border-3 border-black px-3 py-1.5 text-white shadow-[4px_4px_0_0_#000] z-20">
-          <span className="w-2 h-2 rounded-full bg-[#a3f23d] animate-ping" />
-          <span className="font-num text-xs font-black text-[#a3f23d]">
-            ROOM {activeRoom.code.toUpperCase()}
-          </span>
+      {/* Top bar */}
+      <header className="relative z-10 flex-shrink-0 w-full max-w-5xl mx-auto px-1.5 sm:px-2.5 pt-1.5 sm:pt-2 flex items-center gap-1.5 sm:gap-2">
+        <div className="flex items-center gap-1.5 px-2 py-0.5 bg-[var(--accent-lime)] border-2 border-black font-num text-[11px] font-black text-black shadow-[2px_2px_0_0_#000] whitespace-nowrap">
+          <span>{isBaseball ? '⚾' : '🏏'}</span>
+          <span className="hidden sm:inline">{isBaseball ? 'BASEBALL' : 'HAND CRICKET'}</span>
+          <span>{match.format}</span>
+          {!activeRoom && opponentType === 'computer' && (
+            <span className="px-1 bg-black text-[#a3f23d] text-[9px]">{botLevel === 'pro' ? 'PRO' : 'CASUAL'}</span>
+          )}
+        </div>
+
+        {activeRoom && (
           <button
             onClick={handleCopyInviteLink}
-            className="ml-2 px-2 py-0.5 bg-[#ffd60a] hover:bg-[#ffc700] text-black font-num text-[11px] font-black uppercase border border-black flex items-center gap-1 cursor-pointer"
+            className="flex items-center gap-1.5 px-2 py-0.5 bg-black text-[#a3f23d] border-2 border-black font-num text-[11px] font-black shadow-[2px_2px_0_0_#000] whitespace-nowrap cursor-pointer"
+            title="Copy the invite link"
           >
-            <Copy className="w-3 h-3" />
-            {copied ? 'COPIED!' : 'COPY LINK'}
+            <span className="w-1.5 h-1.5 rounded-full bg-[#a3f23d]" />
+            <span>{activeRoom.code.toUpperCase()}</span>
+            {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
           </button>
-        </div>
-      )}
+        )}
 
-      {/* Top Header Bar */}
-      <header className="relative z-10 w-full flex items-center justify-between flex-shrink-0 h-8 max-w-5xl mx-auto">
-        {/* Game Mode Pill */}
-        <div className="flex items-center gap-1.5 px-2.5 py-0.5 bg-[var(--accent-lime)] border-2 sm:border-3 border-black font-num text-[11px] font-black text-black shadow-[2px_2px_0_0_#000]">
-          <span>{isBaseball ? '⚾' : '🏏'}</span>
-          <span>{isBaseball ? 'BASEBALL' : 'HAND CRICKET'} {match.format}</span>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button onClick={toggleTheme} className="theme-toggle" aria-label="Toggle theme">
+        <div className="ml-auto flex items-center gap-1.5">
+          <button
+            onClick={toggleKeypad}
+            className={`h-7 px-2 flex items-center gap-1 border-2 border-black font-num text-[10px] font-black shadow-[2px_2px_0_0_#000] cursor-pointer ${
+              showTouchKeyboard ? 'bg-[#ffd60a] text-black' : 'bg-white text-black'
+            }`}
+            aria-pressed={showTouchKeyboard}
+            title="Touch keypad (or press keys 0-6)"
+          >
+            <Keyboard className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">KEYPAD</span>
+          </button>
+          <button
+            onClick={toggleMute}
+            className="h-7 w-7 flex items-center justify-center border-2 border-black bg-white text-black shadow-[2px_2px_0_0_#000] cursor-pointer"
+            aria-label={muted ? 'Turn sound on' : 'Mute sound'}
+            title={muted ? 'Sound off' : 'Sound on'}
+          >
+            {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            onClick={() => setShowHowToPlay(true)}
+            className="h-7 w-7 flex items-center justify-center border-2 border-black bg-white text-black shadow-[2px_2px_0_0_#000] cursor-pointer"
+            aria-label="How to play"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+          </button>
+          <button onClick={toggleTheme} className="theme-toggle hidden sm:block" aria-label="Toggle theme">
             <div className="theme-toggle-knob" />
           </button>
           <button
-            onClick={handleBackToLanding}
-            className="nb-btn nb-btn--ghost nb-btn--sm py-1 px-2.5 text-xs bg-white text-black border-2 border-black shadow-[2px_2px_0_0_#000]"
+            onClick={requestLeave}
+            className="h-7 px-2.5 font-display text-xs bg-white text-black border-2 border-black shadow-[2px_2px_0_0_#000] cursor-pointer"
           >
             ← BACK
           </button>
         </div>
       </header>
 
+      {/* Notices float over the game so nothing jumps */}
       {(disconnectedNames.length > 0 || roomNotice) && (
-        <div className="relative z-20 max-w-5xl mx-auto w-full flex-shrink-0">
-
+        <div className="absolute z-50 top-10 sm:top-11 left-1/2 -translate-x-1/2 w-[min(94%,40rem)] space-y-1 pointer-events-none" aria-live="polite">
           {disconnectedNames.length > 0 && (
-            <div className="bg-[#ff3b30] text-white border-2 border-black px-3 py-1 font-num text-[11px] font-black uppercase">
-              ⚠ {disconnectedNames.join(', ')} seems disconnected. Waiting for them to come back...
+            <div className="bg-[#ff3b30] text-white border-2 border-black px-3 py-1 font-num text-[11px] font-black uppercase shadow-[2px_2px_0_0_#000]">
+              ⚠ {disconnectedNames.join(', ')} disconnected. Waiting for them to come back (the same link rejoins)...
             </div>
           )}
           {roomNotice && (
-            <div className="bg-[#ffd60a] text-black border-2 border-black px-3 py-1 font-num text-[11px] font-black">
+            <div className="bg-[#ffd60a] text-black border-2 border-black px-3 py-1 font-num text-[11px] font-black shadow-[2px_2px_0_0_#000]">
               {roomNotice}
             </div>
           )}
         </div>
       )}
 
-      {/* Main Gameplay Screen Area */}
-      <main className="relative z-10 flex-1 flex flex-col items-center justify-between gap-1.5 sm:gap-2 max-w-5xl mx-auto w-full min-h-0 py-0.5">
-        {/* Innings Break Notification Overlay */}
-        {match.phase === 'innings_break' && (
-          <div className="absolute inset-0 z-30 flex items-center justify-center p-4 bg-black/60">
-            <div className="nb-card bg-white p-5 text-center border-4 border-black max-w-sm w-full shadow-[6px_6px_0_0_#000] animate-bounce-in">
-              <div className="p-3 mb-3 bg-[#ffd60a] border-3 border-black shadow-[3px_3px_0_0_#000]">
-                <h2 className="font-display text-lg text-black">
-                  {match.innings1.battingTeamId === match.teamA.id
-                    ? match.teamA.name
-                    : match.teamB.name}{' '}
-                  Scored {match.innings1.score}!
-                </h2>
-              </div>
-              <p className="font-num text-xs text-black mb-3">
-                Target → <strong className="font-display text-lg text-[#ff3b30]">{match.target}</strong> runs
-              </p>
-              <button
-                onClick={handleStartSecondInnings}
-                className="nb-btn nb-btn--lime w-full text-sm border-3"
-              >
-                START SECOND INNINGS →
-              </button>
-            </div>
-          </div>
-        )}
-
+      <main className="relative z-10 flex-1 min-h-0 w-full max-w-5xl mx-auto px-1.5 sm:px-2.5 py-1.5 sm:py-2 flex flex-col gap-1.5 sm:gap-2">
         {/* 1. Scoreboard */}
         <Scoreboard match={match} lastEvent={lastBallEvent} myTeamId={myTeamId} />
 
-        {/* Ball History Strip */}
-        {match.ballHistory.length > 0 && (
-          <div className="w-full max-w-5xl mx-auto flex-shrink-0">
-            <div className="flex items-center gap-1 overflow-x-auto px-1 py-1 bg-black/80 border-2 border-black no-scrollbar">
-              {match.ballHistory.slice(-20).map((ball, i) => (
+        {/* Ball-by-ball for this innings (newest on the right) */}
+        {stripEvents.length > 0 && (
+          <div className="flex items-center gap-1 bg-black/85 border-2 border-black px-1 py-1 flex-shrink-0">
+            <span className="flex-shrink-0 px-1 font-num text-[9px] font-black text-[#ffd60a] uppercase">
+              Inn {stripInnings === match.innings2 ? 2 : 1}
+            </span>
+            <div className="flex-1 min-w-0 flex justify-end gap-1 overflow-hidden">
+              {stripEvents.slice(-40).map((ball, i, arr) => (
                 <div
-                  key={i}
-                  className={`flex-shrink-0 w-6 h-6 sm:w-7 sm:h-7 flex items-center justify-center font-num text-[11px] sm:text-xs font-black border-2 border-black ${
-                    ball.isOut
-                      ? 'bg-[#ff3b30] text-white animate-pulse'
-                      : ball.isDouble
-                      ? 'bg-[#a3f23d] text-black'
-                      : ball.isStrike
-                      ? 'bg-[#ffd60a] text-black'
-                      : ball.runsScored === 0
-                      ? 'bg-[#444] text-white'
-                      : ball.runsScored >= 4
-                      ? 'bg-[#4dabf7] text-black'
-                      : 'bg-white text-black'
+                  key={ball.ballNumber}
+                  className={`flex-shrink-0 w-6 h-6 flex items-center justify-center font-num text-[11px] font-black border-2 border-black ${ballChipClass(ball)} ${
+                    i === arr.length - 1 ? 'outline-2 outline-[#ffd60a]' : ''
                   }`}
                   title={ball.description}
                 >
-                  {ball.isOut ? (isBaseball ? 'K' : 'W') : ball.isStrike ? 'S' : ball.isDouble ? '2x' : ball.runsScored}
+                  {ballLabel(ball, isBaseball)}
                 </div>
               ))}
-              <span className="font-num text-[10px] text-white/60 ml-1.5 flex-shrink-0">← balls</span>
             </div>
           </div>
         )}
 
-        {/* 2. Feeds: 4 boxes in 2v2 mode, or 2 large boxes in 1v1 mode */}
-        {is2v2 ? (
-          /* 2v2: me (camera) + teammate + two opponents */
-          (() => {
-            const myP = myTeam.players[mySlot] ?? myTeam.players[0];
-            const mateP = myTeam.players.find((p) => p.id !== myP?.id);
-            const opp1 = oppTeam.players[0];
-            const opp2 = oppTeam.players[1];
-            const batterId = currentInnings?.activeBatterId;
-            const bowlerId = currentInnings?.activeBowlerId;
-            const roleOf = (id?: string) =>
-              !isInnings ? '' : id === batterId ? 'BAT' : id === bowlerId ? (isBaseball ? 'PITCH' : 'BOWL') : 'ON DECK';
-            const lastThrowOf = (id?: string) =>
-              lastBallEvent && id && (lastBallEvent.batterId === id || lastBallEvent.bowlerId === id)
-                ? id === lastBallEvent.batterId
-                  ? lastBallEvent.batterThrow
-                  : lastBallEvent.bowlerThrow
-                : null;
-            const tile = (
-              p: typeof opp1 | undefined,
-              color: string,
-              bg: string,
-              label: string,
-              ready: boolean
-            ) => {
-              const role = roleOf(p?.id);
-              const thrown = lastThrowOf(p?.id);
-              return (
-                <div className="bg-white border-3 sm:border-4 border-black shadow-[4px_4px_0_0_#000] overflow-hidden flex flex-col h-[140px] sm:h-[170px] md:h-[190px]">
-                  <div className={`${color} border-b-2 sm:border-b-3 border-black px-2 py-0.5 flex items-center justify-between text-black flex-shrink-0`}>
-                    <div className="flex items-center gap-1 font-num text-[11px] font-black uppercase truncate">
-                      <span>{(p?.name || label).toUpperCase()}</span>
-                      {role && <span className="opacity-75">[{role}]</span>}
+        {/* 2. Arena: camera feeds take all the height that is left */}
+        <div className="relative flex-1 min-h-0">
+          {is2v2 ? (
+            (() => {
+              const myP = myTeam.players[mySlot] ?? myTeam.players[0];
+              const mateP = myTeam.players.find((p) => p.id !== myP?.id);
+              const opp1 = oppTeam.players[0];
+              const opp2 = oppTeam.players[1];
+              const batterId = currentInnings?.activeBatterId;
+              const bowlerId = currentInnings?.activeBowlerId;
+              const roleOf = (id?: string) =>
+                !isInnings ? '' : id === batterId ? 'BAT' : id === bowlerId ? roleWord : 'NEXT';
+              const lastThrowOf = (id?: string) =>
+                lastBallEvent && id && !shutterDown && (lastBallEvent.batterId === id || lastBallEvent.bowlerId === id)
+                  ? id === lastBallEvent.batterId
+                    ? lastBallEvent.batterThrow
+                    : lastBallEvent.bowlerThrow
+                  : null;
+              const tile = (p: typeof opp1 | undefined, color: string, bg: string, label: string, ready: boolean) => {
+                const role = roleOf(p?.id);
+                const thrown = lastThrowOf(p?.id);
+                return (
+                  <FeedFrame color={color} title={p?.name || label} role={role} ready={ready && Boolean(role) && role !== 'NEXT'}>
+                    <div className={`absolute inset-0 ${bg} flex flex-col items-center justify-center p-1 text-white`}>
+                      {p?.isOut ? (
+                        <span className="font-display text-lg sm:text-xl text-[#ff6b6b]">OUT</span>
+                      ) : thrown !== null ? (
+                        <span className="font-display text-3xl sm:text-4xl drop-shadow-[2px_2px_0_#000]">{thrown}</span>
+                      ) : (
+                        <Users className="w-6 h-6 sm:w-7 sm:h-7 text-white/80" />
+                      )}
+                      <span className="font-num text-[10px] text-white/70 uppercase mt-0.5">
+                        {p?.isOut ? 'dismissed' : `${p?.runs ?? 0} runs`}
+                      </span>
                     </div>
-                    {ready && role && role !== 'ON DECK' && (
-                      <span className="font-num text-[9px] px-1 bg-[#a3f23d] border border-black font-black">READY</span>
-                    )}
-                  </div>
-                  <div className={`relative w-full flex-1 ${bg} flex flex-col items-center justify-center p-2 text-white min-h-0 select-none`}>
-                    {p?.isOut ? (
-                      <span className="font-display text-xl text-[#ff6b6b]">OUT</span>
-                    ) : thrown !== null ? (
-                      <span className="font-display text-4xl font-black drop-shadow-[2px_2px_0_#000]">{thrown}</span>
-                    ) : (
-                      <Users className="w-7 h-7 text-white/80" />
-                    )}
-                    <span className="font-num text-[10px] text-white/70 uppercase mt-1">
-                      {p?.isOut ? 'dismissed' : `${p?.runs ?? 0} runs`}
-                    </span>
+                  </FeedFrame>
+                );
+              };
+              return (
+                <div className="grid h-full gap-1.5 sm:gap-3 grid-rows-[minmax(0,3fr)_minmax(0,2fr)] sm:grid-rows-1 sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+                  <FeedFrame color="bg-[#ffd60a]" title={`${myName} (you)`} role={roleOf(myP?.id)} ready={myThrowReady}>
+                    {myTracker}
+                  </FeedFrame>
+                  <div className="grid min-h-0 gap-1.5 sm:gap-2 grid-cols-3 sm:grid-cols-1 sm:grid-rows-3">
+                    {tile(opp1, 'bg-[#ff6fb5]', 'bg-[#2563eb]', 'OPPONENT 1', oppThrowReady)}
+                    {tile(opp2, 'bg-[#ff6fb5]', 'bg-[#1e3a8a]', 'OPPONENT 2', oppThrowReady)}
+                    {tile(mateP, 'bg-[#a3f23d]', 'bg-[#1e293b]', 'TEAMMATE', myThrowReady)}
                   </div>
                 </div>
               );
-            };
-            return (
-              <div className="grid grid-cols-2 gap-2 sm:gap-3 w-full flex-shrink-0">
-                {/* Me (camera) spans both rows on the left */}
-                <div className="bg-white border-3 sm:border-4 border-black shadow-[4px_4px_0_0_#000] overflow-hidden flex flex-col h-[300px] sm:h-[364px] md:h-[404px] row-span-2">
-                  <div className="bg-[#ffd60a] border-b-2 sm:border-b-3 border-black px-2 py-0.5 flex items-center justify-between text-black flex-shrink-0">
-                    <div className="flex items-center gap-1 font-num text-[11px] font-black uppercase truncate">
-                      <span>{myName} (YOU)</span>
-                      {roleOf(myP?.id) && <span className="opacity-75">[{roleOf(myP?.id)}]</span>}
+            })()
+          ) : (
+            /* 1v1: stacked on phones, side by side on wider screens */
+            <div className="grid h-full gap-1.5 sm:gap-3 grid-rows-2 sm:grid-rows-1 sm:grid-cols-2">
+              <FeedFrame
+                color="bg-[#ffd60a]"
+                title={myName}
+                role={isInnings ? (myIsBatting ? 'BAT' : roleWord) : ''}
+                ready={myThrowReady}
+              >
+                {myTracker}
+              </FeedFrame>
+
+              <FeedFrame
+                color="bg-[#ff6fb5]"
+                title={oppName}
+                role={isInnings ? (oppIsBatting ? 'BAT' : roleWord) : ''}
+                ready={oppThrowReady}
+              >
+                <div className="absolute inset-0 bg-[#2563eb] flex flex-col items-center justify-center p-2 text-white">
+                  {activeRoom && activeRoom.players.length < 2 ? (
+                    <div className="flex flex-col items-center justify-center text-center p-3 w-full h-full">
+                      <div className="w-3.5 h-3.5 rounded-full bg-[#a3f23d] animate-ping mb-2" />
+                      <span className="font-num text-xs sm:text-sm font-black uppercase tracking-wider text-[#ffd60a] mb-1">
+                        WAITING FOR FRIEND TO JOIN...
+                      </span>
+                      <div className="bg-black/70 border-3 border-black px-4 py-1.5 mb-2.5 shadow-[2px_2px_0_0_#000]">
+                        <span className="font-mono text-3xl font-black text-white tracking-widest">
+                          {activeRoom.code.toUpperCase()}
+                        </span>
+                      </div>
+                      <button
+                        onClick={handleShareInvite}
+                        className="px-4 py-2 bg-[#ffd60a] text-black border-2 border-black font-display text-xs sm:text-sm uppercase shadow-[3px_3px_0_0_#000] flex items-center gap-2 cursor-pointer"
+                      >
+                        {copied ? <Check className="w-4 h-4" /> : <Share2 className="w-4 h-4" />}
+                        <span>{copied ? 'LINK COPIED!' : 'INVITE A FRIEND'}</span>
+                      </button>
                     </div>
-                    {myThrowReady && (
-                      <span className="font-num text-[9px] px-1 bg-[#a3f23d] border border-black font-black">READY</span>
-                    )}
-                  </div>
-                  <div className="relative w-full flex-1 bg-black min-h-0 overflow-hidden">
-                    <WebcamHandTracker
-                      ref={trackerRef}
-                      playerLabel={myName}
-                      cooldownRemaining={ballCooldownRemaining}
-                      countdownLabel={countdownLabel}
-                      lockedValue={lockedValue}
-                      hint={isInnings && !iAmActive ? 'Not your ball - cheer on your teammate' : null}
-                      onStream={handleLocalStream}
-                    />
-                  </div>
-                </div>
-                {tile(opp1, 'bg-[#ff6fb5]', 'bg-[#2563eb]', 'OPPONENT 1', oppThrowReady)}
-                {tile(opp2, 'bg-[#ff6fb5]', 'bg-[#1e3a8a]', 'OPPONENT 2', oppThrowReady)}
-                {tile(mateP, 'bg-[#a3f23d]', 'bg-[#1e293b]', 'TEAMMATE', myThrowReady)}
-              </div>
-            );
-          })()
-        ) : (
-          /* 1v1: 2 large side-by-side feeds */
-          <div className="grid grid-cols-2 gap-2 sm:gap-3 w-full flex-shrink-0">
-            {/* Player 1 (You) Feed */}
-            <div className="bg-white border-3 sm:border-4 border-black shadow-[4px_4px_0_0_#000] overflow-hidden flex flex-col h-[270px] sm:h-[300px] md:h-[330px]">
-              {/* Yellow window bar */}
-              <div className="bg-[#ffd60a] border-b-2 sm:border-b-3 border-black px-2.5 py-1 flex items-center justify-between text-black flex-shrink-0">
-                <div className="flex items-center gap-1.5 font-num text-[11px] sm:text-xs font-black uppercase truncate max-w-[160px]">
-                  <span className="w-2.5 h-2.5 rounded-full border border-black bg-white inline-block flex-shrink-0" />
-                  <span>{myName}</span>
-                  {match.phase === 'innings1' || match.phase === 'innings2' ? (
-                    <span className="opacity-75">
-                      ({myIsBatting ? 'BAT' : isBaseball ? 'PITCH' : 'BOWL'})
-                    </span>
-                  ) : null}
-                </div>
-                {myThrowReady ? (
-                  <span className="font-num text-[9px] px-1.5 py-0.5 bg-[#a3f23d] border border-black font-black">
-                    READY
-                  </span>
-                ) : null}
-              </div>
-
-              {/* Webcam Box */}
-              <div className="relative w-full flex-1 bg-black min-h-0 overflow-hidden">
-                <WebcamHandTracker
-                      ref={trackerRef}
-                      playerLabel={myName}
-                      cooldownRemaining={ballCooldownRemaining}
-                      countdownLabel={countdownLabel}
-                      lockedValue={lockedValue}
-                      hint={isInnings && !iAmActive ? 'Not your ball - cheer on your teammate' : null}
-                      onStream={handleLocalStream}
-                    />
-              </div>
-            </div>
-
-            {/* Player 2 (Computer / Opponent) Feed */}
-            <div className="bg-white border-3 sm:border-4 border-black shadow-[4px_4px_0_0_#000] overflow-hidden flex flex-col h-[270px] sm:h-[300px] md:h-[330px]">
-              {/* Pink window bar */}
-              <div className="bg-[#ff6fb5] border-b-2 sm:border-b-3 border-black px-2.5 py-1 flex items-center justify-between text-black flex-shrink-0">
-                <div className="flex items-center gap-1.5 font-num text-[11px] sm:text-xs font-black uppercase truncate max-w-[160px]">
-                  <div className="flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full border border-black bg-white inline-block flex-shrink-0" />
-                    <span className="w-2 h-2 rounded-full border border-black bg-white inline-block flex-shrink-0" />
-                    <span className="w-2 h-2 rounded-full border border-black bg-white inline-block flex-shrink-0" />
-                  </div>
-                  <span>{oppName.toUpperCase()}</span>
-                  {match.phase === 'innings1' || match.phase === 'innings2' ? (
-                    <span className="opacity-75">
-                      ({oppIsBatting ? 'BAT' : isBaseball ? 'PITCH' : 'BOWL'})
-                    </span>
-                  ) : null}
-                </div>
-                {oppThrowReady ? (
-                  <span className="font-num text-[9px] px-1.5 py-0.5 bg-[#a3f23d] border border-black font-black">
-                    READY
-                  </span>
-                ) : null}
-              </div>
-
-              {/* Opponent Card / Waiting State */}
-              <div className="relative w-full flex-1 bg-[#2563eb] border-2 border-black flex flex-col items-center justify-center p-2 text-white min-h-0 select-none overflow-hidden">
-                {activeRoom && activeRoom.players.length < 2 ? (
-                  /* In-game waiting state for friend with room code & copy button */
-                  <div className="flex flex-col items-center justify-center text-center p-3 w-full h-full animate-slide-up">
-                    <div className="w-3.5 h-3.5 rounded-full bg-[#a3f23d] animate-ping mb-2" />
-                    <span className="font-num text-xs sm:text-sm font-black uppercase tracking-wider text-[#ffd60a] mb-1">
-                      WAITING FOR FRIEND TO JOIN...
-                    </span>
-                    <div className="bg-black/70 border-3 border-black px-4 py-1.5 mb-2.5 shadow-[2px_2px_0_0_#000]">
-                      <span className="font-mono text-3xl font-black text-white tracking-widest">
-                        {activeRoom.code.toUpperCase()}
+                  ) : activeRoom && remoteStream ? (
+                    <RemoteVideo stream={remoteStream} label={oppName} shuttered={shutterDown} />
+                  ) : activeRoom ? (
+                    <div className="flex flex-col items-center justify-center">
+                      <span className="font-num text-[10px] text-white/70 uppercase mb-1">Connecting video...</span>
+                      <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-white/20 border-3 border-white flex items-center justify-center mb-1 shadow-[2px_2px_0_#000]">
+                        <Users className="w-9 h-9 sm:w-11 sm:h-11 text-white" />
+                      </div>
+                      <span className="font-num text-xs sm:text-sm font-black uppercase tracking-wider text-white">{oppName}</span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center">
+                      <RobotIcon />
+                      <span className="mt-1 px-1.5 bg-black/40 font-num text-[10px] font-black uppercase tracking-wider">
+                        {botLevel === 'pro' ? 'Pro: learning your habits' : 'Casual'}
                       </span>
                     </div>
-                    <button
-                      onClick={handleCopyInviteLink}
-                      className="px-4 py-2 bg-[#ffd60a] hover:bg-[#ffc700] text-black border-2 border-black font-display text-xs sm:text-sm font-black uppercase shadow-[3px_3px_0_0_#000] flex items-center gap-2 cursor-pointer transition-all"
-                    >
-                      {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                      <span>{copied ? 'LINK COPIED!' : 'COPY INVITE LINK'}</span>
-                    </button>
-                    <span className="font-num text-[10px] text-white/80 mt-2 max-w-xs">
-                      Share this code or link with your friend to connect instantly!
-                    </span>
-                  </div>
-                ) : activeRoom && remoteStream ? (
-                  <RemoteVideo stream={remoteStream} label={oppName} />
-                ) : activeRoom ? (
-                  /* Connected Friend (no video yet) */
-                  <div className="flex flex-col items-center justify-center mb-1">
-                    <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-white/20 border-3 border-white flex items-center justify-center mb-1 shadow-[2px_2px_0_#000]">
-                      <Users className="w-9 h-9 sm:w-11 sm:h-11 text-white" />
-                    </div>
-                    <span className="font-num text-xs sm:text-sm font-black uppercase tracking-wider text-white">
-                      {oppName}
-                    </span>
-                  </div>
-                ) : (
-                  /* Retro Robot SVG */
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="currentColor"
-                    className="w-16 h-16 sm:w-20 sm:h-20 text-white drop-shadow-[2px_2px_0_#000]"
-                  >
-                    <rect x="11" y="1" width="2" height="3" rx="1" />
-                    <circle cx="12" cy="1" r="1.5" />
-                    <rect x="4" y="4" width="16" height="10" rx="2" />
-                    <rect x="7" y="7" width="3" height="3" rx="0.5" fill="#2563eb" />
-                    <rect x="14" y="7" width="3" height="3" rx="0.5" fill="#2563eb" />
-                    <rect x="9" y="11" width="6" height="1.5" rx="0.5" fill="#2563eb" />
-                    <rect x="2" y="7" width="2" height="4" rx="1" />
-                    <rect x="20" y="7" width="2" height="4" rx="1" />
-                    <path d="M5 15h14v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5z" />
-                    <rect x="2" y="16" width="2" height="4" rx="1" />
-                    <rect x="20" y="16" width="2" height="4" rx="1" />
-                  </svg>
-                )}
+                  )}
 
-                {/* Throw Number Display */}
-                {(activeRoom ? activeRoom.players.length >= 2 : true) &&
-                  (oppDisplayedThrow !== null || match.phase === 'match_over') && (
-                    <div className="relative z-10 font-display text-5xl sm:text-6xl font-black text-white leading-none mt-1 animate-bounce-in drop-shadow-[2px_2px_0_#000]">
-                      {oppDisplayedThrow !== null ? oppDisplayedThrow : 0}
+                  {/* The opponent's last throw */}
+                  {(activeRoom ? activeRoom.players.length >= 2 && !remoteStream : true) && oppDisplayedThrow !== null && (
+                    <div className="relative z-10 font-display text-5xl sm:text-6xl text-white leading-none mt-1 drop-shadow-[2px_2px_0_#000]">
+                      {oppDisplayedThrow}
                     </div>
                   )}
-              </div>
+                  {!activeRoom && shutterDown && isInnings && (
+                    <span className="absolute bottom-2 font-num text-[10px] font-black uppercase text-white/80">
+                      {oppThrowReady ? 'Ready' : 'Thinking...'}
+                    </span>
+                  )}
+                </div>
+              </FeedFrame>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* 3. Commentary Card */}
+          {/* Big result of the last ball */}
+          {showReveal && lastBallEvent && (
+            <BallReveal
+              key={`${lastBallEvent.innings}-${lastBallEvent.ballNumber}-${match.ballHistory.length}`}
+              event={lastBallEvent}
+              isBaseball={isBaseball}
+              myName={is2v2 ? playerName2(lastIBatted ? lastBallEvent.batterId : lastBallEvent.bowlerId) ?? myName : myName}
+              oppName={is2v2 ? playerName2(lastIBatted ? lastBallEvent.bowlerId : lastBallEvent.batterId) ?? oppName : oppName}
+              iBatted={lastIBatted}
+            />
+          )}
+        </div>
+
+        {/* 3. What is happening / what to do */}
         <CommentaryCard
           match={match}
           lastEvent={lastBallEvent}
           onCallToss={handleCallToss}
           onChooseToss={handleChooseToss}
           onPlayAgain={handlePlayAgain}
-          onBackToLanding={handleBackToLanding}
+          onShowResult={match.phase === 'match_over' && !showSummary ? () => setHiddenResultKey(null) : undefined}
           myTeamId={myTeamId}
           isCaptain={isCaptain}
+          myName={is2v2 ? myTeam.name : myName}
+          oppName={oppName}
         />
 
-        {/* 4. Touch Keyboard Toggle Drawer */}
-        <div className="relative w-full flex justify-end flex-shrink-0">
-          <button
-            onClick={() => setShowTouchKeyboard(!showTouchKeyboard)}
-            className="bg-white hover:bg-[#ffd60a] border-2 border-black px-2.5 py-0.5 font-num text-[10px] font-bold text-black shadow-[2px_2px_0_0_#000] flex items-center gap-1.5 cursor-pointer"
-          >
-            <Keyboard className="w-3 h-3" />
-            <span>{showTouchKeyboard ? 'Hide keypad' : 'Touch keypad'}</span>
-          </button>
-        </div>
-
-        {/* Pop-up Overlay Keyboard Fallback */}
+        {/* 4. Touch keypad, docked */}
         {showTouchKeyboard && (
-          <div className="fixed bottom-12 left-1/2 -translate-x-1/2 w-full max-w-md bg-white border-3 border-black p-2.5 shadow-[6px_6px_0_0_#000] z-50 animate-slide-up">
-            <div className="flex justify-between items-center mb-1">
-              <span className="font-num text-[10px] font-black uppercase text-black">
-                TOUCH KEYPAD CONTROLS
-              </span>
-              <button onClick={() => setShowTouchKeyboard(false)} className="text-black font-black">
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <KeyboardFallback
-              playerLabel={myName}
-              selectedThrow={lockedValue ?? pendingThrows[myKey]}
-              disabled={!iAmActive || myThrowReady}
-              onThrow={(val) => {
-                handlePlayerThrow(val);
-                setShowTouchKeyboard(false);
-              }}
-            />
-          </div>
+          <KeyboardFallback
+            selectedThrow={lockedValue ?? pendingThrows[myKey]}
+            disabled={!iAmActive || myThrowReady}
+            onThrow={handlePlayerThrow}
+            onClose={toggleKeypad}
+          />
         )}
       </main>
+
+      {/* Overlays over the whole screen */}
+      {match.phase === 'innings_break' && (
+        <InningsBreak
+          key={`break-${match.innings1.balls}-${match.innings1.score}`}
+          match={match}
+          myTeamId={myTeamId}
+          autoStartMs={INNINGS_BREAK_MS}
+          onStart={handleStartSecondInnings}
+        />
+      )}
+      {showSummary && resultKey && (
+        <MatchSummary
+          key={resultKey}
+          match={match}
+          myTeamId={myTeamId}
+          myLabel={is2v2 ? myTeam.name : myName}
+          oppLabel={oppName}
+          series={seriesView}
+          online={Boolean(activeRoom)}
+          onPlayAgain={handlePlayAgain}
+          onBack={handleBackToLanding}
+          onHide={() => setHiddenResultKey(resultKey)}
+        />
+      )}
+      {confirmLeave && (
+        <div className="absolute inset-0 z-50 bg-black/65 flex items-center justify-center p-4">
+          <div className="w-full max-w-xs bg-white text-black border-4 border-black shadow-[6px_6px_0_0_#000] p-4 animate-bounce-in">
+            <h3 className="font-display text-lg">LEAVE THE MATCH?</h3>
+            <p className="font-num text-xs mt-1 mb-3">
+              {activeRoom
+                ? sessionRole === 'host'
+                  ? 'You are the host: leaving ends the match for everyone.'
+                  : 'Your friend will be left waiting for you.'
+                : 'This match will be lost.'}
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button onClick={() => setConfirmLeave(false)} className="py-2 bg-[#a3f23d] border-3 border-black font-display text-sm shadow-[2px_2px_0_0_#000] cursor-pointer" autoFocus>
+                STAY
+              </button>
+              <button onClick={handleBackToLanding} className="py-2 bg-white border-3 border-black font-display text-sm shadow-[2px_2px_0_0_#000] cursor-pointer">
+                LEAVE
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showHowToPlay && <HowToPlayModal onClose={() => setShowHowToPlay(false)} />}
     </div>
+  );
+}
+
+/* =========================================== */
+/* Feed frame: coloured title bar + content    */
+/* =========================================== */
+function FeedFrame({
+  color,
+  title,
+  role,
+  ready,
+  children,
+}: {
+  color: string;
+  title: string;
+  role?: string;
+  ready?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="bg-white border-3 sm:border-4 border-black shadow-[3px_3px_0_0_#000] sm:shadow-[4px_4px_0_0_#000] overflow-hidden flex flex-col min-h-0 min-w-0 h-full">
+      <div className={`${color} border-b-2 sm:border-b-3 border-black px-2 py-0.5 flex items-center justify-between gap-1 text-black flex-shrink-0`}>
+        <div className="flex items-center gap-1 font-num text-[10px] sm:text-xs font-black uppercase min-w-0">
+          <span className="truncate">{title}</span>
+          {role && <span className="opacity-75 flex-shrink-0">({role})</span>}
+        </div>
+        {ready && (
+          <span className="font-num text-[9px] px-1 bg-[#a3f23d] border border-black font-black flex-shrink-0">READY</span>
+        )}
+      </div>
+      <div className="relative flex-1 min-h-0 bg-black overflow-hidden">{children}</div>
+    </div>
+  );
+}
+
+function RobotIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" className="w-14 h-14 sm:w-20 sm:h-20 text-white drop-shadow-[2px_2px_0_#000]" aria-hidden>
+      <rect x="11" y="1" width="2" height="3" rx="1" />
+      <circle cx="12" cy="1" r="1.5" />
+      <rect x="4" y="4" width="16" height="10" rx="2" />
+      <rect x="7" y="7" width="3" height="3" rx="0.5" fill="#2563eb" />
+      <rect x="14" y="7" width="3" height="3" rx="0.5" fill="#2563eb" />
+      <rect x="9" y="11" width="6" height="1.5" rx="0.5" fill="#2563eb" />
+      <rect x="2" y="7" width="2" height="4" rx="1" />
+      <rect x="20" y="7" width="2" height="4" rx="1" />
+      <path d="M5 15h14v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5z" />
+      <rect x="2" y="16" width="2" height="4" rx="1" />
+      <rect x="20" y="16" width="2" height="4" rx="1" />
+    </svg>
   );
 }
 
@@ -1312,7 +1566,7 @@ function HowToPlayModal({ onClose }: { onClose: () => void }) {
           <span className="font-display text-sm uppercase tracking-wider font-black">
             HOW TO PLAY ODDOREVE
           </span>
-          <button onClick={onClose} className="p-1 hover:bg-black/10">
+          <button onClick={onClose} className="p-1 hover:bg-black/10" aria-label="Close">
             <X className="w-4 h-4 text-black" />
           </button>
         </div>
@@ -1324,16 +1578,17 @@ function HowToPlayModal({ onClose }: { onClose: () => void }) {
 
           <div>
             <h4 className="font-display text-xs uppercase tracking-wider mb-1.5 text-black">
-              HAND THROWS (1 TO 6 RUNS)
+              HAND THROWS (0 TO 6)
             </h4>
             <div className="grid grid-cols-2 gap-1.5 font-num text-xs">
               {[
-                ['☝️ One finger', '1 run'],
-                ['✌️ Peace sign', '2 runs'],
-                ['🤟 Three fingers', '3 runs'],
-                ['🖖 Four fingers', '4 runs'],
-                ['🖐️ Open palm', '5 runs'],
-                ['👍 Thumbs up', '6 runs'],
+                ['✊ Closed fist', '0'],
+                ['☝️ One finger', '1'],
+                ['✌️ Peace sign', '2'],
+                ['🤟 Three fingers', '3'],
+                ['🖖 Four fingers', '4'],
+                ['🖐️ Open palm', '5'],
+                ['👍 Thumbs up', '6'],
               ].map(([gesture, value]) => (
                 <div key={gesture} className="p-1.5 bg-[#f5f0e1] border-2 border-black text-black">
                   <strong>{gesture}</strong> → {value}
@@ -1341,7 +1596,7 @@ function HowToPlayModal({ onClose }: { onClose: () => void }) {
               ))}
             </div>
             <p className="font-num text-[10px] text-[#666] mt-1.5">
-              * Closed fist = 0. A ball with no hand in view is a re-ball.
+              * A ball with no hand in view is a re-ball.
             </p>
           </div>
 
@@ -1350,15 +1605,17 @@ function HowToPlayModal({ onClose }: { onClose: () => void }) {
               RULES
             </h4>
             <ul className="space-y-1 text-xs font-body text-[#333] list-disc pl-4">
-              <li><strong>3-2-1:</strong> Both players show their number when the countdown ends. Your last 0.6s is what counts.</li>
+              <li><strong>3 - 2 - 1 - THROW!</strong> Show your number when it says THROW and hold it until it says LOCKED. Showing it on &quot;1&quot; works too.</li>
+              <li><strong>No camera?</strong> Press keys 0-6, or turn on the KEYPAD and tap before THROW.</li>
               <li><strong>Cricket:</strong> Batter scores their throw. If both throw the same number → OUT!</li>
               <li><strong>Baseball:</strong> Difference of 1 (or 6 and 1) is a strike. 3 consecutive strikes = OUT! Same throw at 0 strikes = double runs! Hits reset strike count.</li>
               <li><strong>2v2 Mode:</strong> Both batters must be dismissed. Bowlers rotate every 6 balls (1 over).</li>
+              <li><strong>Computer:</strong> Casual throws at random. Pro remembers which numbers you like and plays against them, so mix it up!</li>
             </ul>
           </div>
 
           <button onClick={onClose} className="nb-btn nb-btn--lime w-full text-xs border-3">
-            GOT IT, LET'S PLAY!
+            GOT IT, LET&apos;S PLAY!
           </button>
         </div>
       </div>
@@ -1375,7 +1632,10 @@ function RoomLobby({
   copied,
   notice,
   disconnectedNames,
+  remoteStream,
+  onStream,
   onCopy,
+  onShare,
   onStart,
   onLeave,
 }: {
@@ -1384,7 +1644,10 @@ function RoomLobby({
   copied: boolean;
   notice: string | null;
   disconnectedNames: string[];
+  remoteStream: MediaStream | null;
+  onStream: (stream: MediaStream | null) => void;
   onCopy: () => void;
+  onShare: () => void;
   onStart: () => void;
   onLeave: () => void;
 }) {
@@ -1393,84 +1656,124 @@ function RoomLobby({
   const full = room.players.length >= capacity;
   const modeLabel = room.mode === 'baseball' ? '⚾ BASEBALL' : '🏏 HAND CRICKET';
   const slots = Array.from({ length: capacity }, (_, i) => room.players[i] ?? null);
+  const me = room.players.find((p) => p.id === myPlayerId);
+  const friend = room.format === '1v1' ? room.players.find((p) => p.id !== myPlayerId) : undefined;
+  const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-[var(--bg-primary)] p-4 select-none">
-      <div className="w-full max-w-sm bg-white border-4 border-black shadow-[6px_6px_0_0_#000] animate-slide-up text-black">
-        <div className="bg-black px-4 py-2 flex items-center justify-between">
-          <span className="font-num text-xs font-black text-[#a3f23d] uppercase">
-            {modeLabel} · {room.format}
-          </span>
-          <button onClick={onLeave} className="font-num text-[11px] text-white/80 underline uppercase cursor-pointer">
-            Leave
-          </button>
-        </div>
-        <div className="p-4 space-y-3">
-          <div className="bg-[#1a1a1a] border-3 border-black p-3 text-center">
-            <div className="font-num text-[11px] text-[#aaa] uppercase mb-1">Room code</div>
-            <div className="font-mono text-4xl font-black text-[#ffd60a] tracking-widest">
-              {room.code.toUpperCase()}
-            </div>
+    <div className="min-h-screen flex items-center justify-center bg-[var(--bg-primary)] p-3 sm:p-4 select-none">
+      <div className="w-full max-w-sm md:max-w-3xl grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] animate-slide-up">
+        <div className="bg-white border-4 border-black shadow-[6px_6px_0_0_#000] text-black">
+          <div className="bg-black px-4 py-2 flex items-center justify-between">
+            <span className="font-num text-xs font-black text-[#a3f23d] uppercase">
+              {modeLabel} · {room.format}
+            </span>
+            <button onClick={onLeave} className="font-num text-[11px] text-white/80 underline uppercase cursor-pointer">
+              Leave
+            </button>
           </div>
+          <div className="p-4 space-y-3">
+            <div className="bg-[#1a1a1a] border-3 border-black p-3 text-center">
+              <div className="font-num text-[11px] text-[#aaa] uppercase mb-1">Room code</div>
+              <div className="font-mono text-4xl font-black text-[#ffd60a] tracking-widest">
+                {room.code.toUpperCase()}
+              </div>
+            </div>
 
-          <button
-            onClick={onCopy}
-            className="w-full py-2.5 bg-[#ffd60a] border-3 border-black font-display text-sm font-black uppercase shadow-[3px_3px_0_0_#000] flex items-center justify-center gap-2 cursor-pointer"
-          >
-            {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-            <span>{copied ? 'LINK COPIED!' : 'COPY INVITE LINK'}</span>
-          </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={canShare ? onShare : onCopy}
+                className="col-span-2 py-2.5 bg-[#ffd60a] border-3 border-black font-display text-sm uppercase shadow-[3px_3px_0_0_#000] flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {canShare ? <Share2 className="w-4 h-4" /> : copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                <span>{canShare ? 'INVITE A FRIEND' : copied ? 'LINK COPIED!' : 'COPY INVITE LINK'}</span>
+              </button>
+              {canShare && (
+                <button onClick={onCopy} className="col-span-2 font-num text-[11px] underline cursor-pointer">
+                  {copied ? 'Link copied!' : 'or copy the link'}
+                </button>
+              )}
+            </div>
 
-          <div className="space-y-2">
-            {slots.map((p, i) =>
-              p ? (
-                <div
-                  key={p.id}
-                  className={`flex items-center gap-2.5 px-3 py-2 border-3 border-black font-num text-sm font-black ${
-                    p.teamId === 'team_a' ? 'bg-[#a3f23d]' : 'bg-[#4dabf7]'
-                  }`}
-                >
-                  <span className="flex-1 truncate">{p.name}</span>
-                  <span className="text-[10px] text-black/70">
-                    {room.format === '2v2' ? (p.teamId === 'team_a' ? 'TEAM A' : 'TEAM B') : ''}
-                    {p.isHost ? ' HOST' : ''}
-                    {p.id === myPlayerId ? ' (YOU)' : ''}
-                    {disconnectedNames.includes(p.name) ? ' · AWAY' : ''}
-                  </span>
-                </div>
-              ) : (
-                <div
-                  key={`empty-${i}`}
-                  className="flex items-center gap-2.5 px-3 py-2 border-3 border-dashed border-[#ccc] bg-[#f5f5f5] font-num text-sm text-[#999]"
-                >
-                  <span className="w-2.5 h-2.5 rounded-full border-2 border-[#ccc] animate-pulse" />
-                  Waiting for player {i + 1}...
-                </div>
-              )
+            <div className="space-y-2">
+              {slots.map((p, i) =>
+                p ? (
+                  <div
+                    key={p.id}
+                    className={`flex items-center gap-2.5 px-3 py-2 border-3 border-black font-num text-sm font-black ${
+                      p.teamId === 'team_a' ? 'bg-[#a3f23d]' : 'bg-[#4dabf7]'
+                    }`}
+                  >
+                    <span className="flex-1 truncate">{p.name}</span>
+                    <span className="text-[10px] text-black/70">
+                      {room.format === '2v2' ? (p.teamId === 'team_a' ? 'TEAM A' : 'TEAM B') : ''}
+                      {p.isHost ? ' HOST' : ''}
+                      {p.id === myPlayerId ? ' (YOU)' : ''}
+                      {disconnectedNames.includes(p.name) ? ' · AWAY' : ''}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    key={`empty-${i}`}
+                    className="flex items-center gap-2.5 px-3 py-2 border-3 border-dashed border-[#ccc] bg-[#f5f5f5] font-num text-sm text-[#999]"
+                  >
+                    <span className="w-2.5 h-2.5 rounded-full border-2 border-[#ccc] animate-pulse" />
+                    Waiting for player {i + 1}...
+                  </div>
+                )
+              )}
+            </div>
+
+            {isHost ? (
+              <button
+                onClick={onStart}
+                disabled={!full}
+                className="w-full py-3 bg-[#a3f23d] border-3 border-black font-display text-base font-black uppercase shadow-[4px_4px_0_0_#000] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {full ? 'START MATCH!' : `NEED ${capacity - room.players.length} MORE PLAYER${capacity - room.players.length === 1 ? '' : 'S'}`}
+              </button>
+            ) : (
+              <div className="py-3 border-3 border-[#a3f23d] bg-[#f0ffd8] text-center font-num text-xs font-black uppercase">
+                {full ? 'Waiting for the host to start...' : 'Waiting for more players to join...'}
+              </div>
+            )}
+
+            <p className="font-num text-[10px] text-[#666] text-center">
+              Peer-to-peer match: the host keeps this tab open for the whole game.
+            </p>
+
+            {notice && (
+              <div className="p-2 bg-[#ffd60a] text-black border-2 border-black font-num text-xs font-bold">{notice}</div>
             )}
           </div>
+        </div>
 
-          <p className="font-num text-[10px] text-[#666] text-center">
-            Peer-to-peer match: the host keeps this tab open for the whole game.
-          </p>
-
-          {isHost ? (
-            <button
-              onClick={onStart}
-              disabled={!full}
-              className="w-full py-3 bg-[#a3f23d] border-3 border-black font-display text-base font-black uppercase shadow-[4px_4px_0_0_#000] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {full ? 'START MATCH!' : `NEED ${capacity - room.players.length} MORE PLAYER${capacity - room.players.length === 1 ? '' : 'S'}`}
-            </button>
-          ) : (
-            <div className="py-3 border-3 border-[#a3f23d] bg-[#f0ffd8] text-center font-num text-xs font-black uppercase">
-              {full ? 'Waiting for the host to start...' : 'Waiting for more players to join...'}
+        {/* Camera check: see that your hand is read before the match starts */}
+        <div className="bg-white border-4 border-black shadow-[6px_6px_0_0_#000] text-black flex flex-col">
+          <div className="bg-[#ffd60a] border-b-3 border-black px-3 py-1.5 font-num text-[11px] font-black uppercase flex justify-between">
+            <span>Camera check</span>
+            <span className="text-black/60 normal-case font-bold">Show 1 to 6 fingers</span>
+          </div>
+          <div className={`grid gap-1 p-1 bg-black ${friend ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            <div className="relative aspect-[4/3]">
+              <WebcamHandTracker playerLabel={me?.name ?? 'You'} onStream={onStream} />
             </div>
-          )}
-
-          {notice && (
-            <div className="p-2 bg-[#ff3b30] text-white border-2 border-black font-num text-xs font-bold">{notice}</div>
-          )}
+            {friend && (
+              <div className="relative aspect-[4/3] bg-[#1e3a8a] flex items-center justify-center">
+                {remoteStream ? (
+                  <RemoteVideo stream={remoteStream} label={friend.name} shuttered={false} />
+                ) : (
+                  <span className="font-num text-[10px] font-black uppercase text-white/80 text-center px-2">
+                    Connecting {friend.name}&apos;s video...
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <p className="font-num text-[10px] text-[#555] px-3 py-2">
+            Good light and your hand fully in the frame work best. If the badge says <strong>SEES</strong> the right number,
+            you are ready. No camera? You can play with keys 0-6.
+          </p>
         </div>
       </div>
     </div>
@@ -1480,7 +1783,7 @@ function RoomLobby({
 /* =========================================== */
 /* Opponent live video (WebRTC)                */
 /* =========================================== */
-function RemoteVideo({ stream, label }: { stream: MediaStream; label: string }) {
+function RemoteVideo({ stream, label, shuttered }: { stream: MediaStream; label: string; shuttered: boolean }) {
   const ref = useRef<HTMLVideoElement | null>(null);
   useEffect(() => {
     if (ref.current && ref.current.srcObject !== stream) {
@@ -1491,6 +1794,13 @@ function RemoteVideo({ stream, label }: { stream: MediaStream; label: string }) 
   return (
     <div className="absolute inset-0 bg-black">
       <video ref={ref} playsInline autoPlay muted className="w-full h-full object-cover mirror" />
+      {/* Sightscreen: nobody can see the other hand until both throws are locked */}
+      {shuttered && (
+        <div className="absolute inset-0 bg-[#1e3a8a] flex flex-col items-center justify-center text-center">
+          <span className="font-display text-lg sm:text-xl text-white tracking-wider">SIGHTSCREEN</span>
+          <span className="font-num text-[10px] text-white/80 uppercase">Hidden until both throws lock</span>
+        </div>
+      )}
       <span className="absolute left-1 bottom-1 px-1.5 py-0.5 bg-black/70 text-white font-num text-[10px] font-black uppercase">
         {label}
       </span>
